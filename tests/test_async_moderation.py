@@ -327,3 +327,94 @@ def test_worker_temporary_model_errors_then_completes(moderation_records):
     completed = client.get(f'/moderation_result/{task_id}').json()
     assert completed['status'] == 'completed'
     assert completed['is_violation'] is False
+
+
+
+def test_database_unavailable_does_not_ack_message():
+    """If failure cannot be saved, Kafka message must not be acknowledged."""
+    event = {
+        'event_id': str(uuid4()),
+        'task_id': 123,
+        'item_id': 456,
+        'created_at': '2026-01-01T00:00:00Z',
+    }
+    producer = SimpleNamespace(send_and_wait=AsyncMock())
+
+    with patch.object(
+        worker, 'handle_with_retry', new_callable=AsyncMock
+    ) as handle, patch.object(
+        worker, 'mark_failed', new_callable=AsyncMock
+    ) as mark_failed:
+        handle.side_effect = worker.TemporaryModerationError(
+            'Database unavailable'
+        )
+        mark_failed.side_effect = ConnectionError(
+            'Database still unavailable'
+        )
+
+        with pytest.raises(
+            ConnectionError, match='Database still unavailable'
+        ):
+            asyncio.run(
+                worker.process_message(producer, kafka_message(event))
+            )
+
+    producer.send_and_wait.assert_not_awaited()
+
+
+def test_dlq_failure_prevents_successful_processing():
+    """An unavailable DLQ must not count as successful processing."""
+    event = {
+        'event_id': str(uuid4()),
+        'task_id': 123,
+        'item_id': 456,
+        'created_at': '2026-01-01T00:00:00Z',
+    }
+    producer = SimpleNamespace(
+        send_and_wait=AsyncMock(
+            side_effect=RuntimeError('DLQ unavailable')
+        )
+    )
+
+    with patch.object(
+        worker, 'handle_with_retry', new_callable=AsyncMock
+    ) as handle, patch.object(
+        worker, 'mark_failed', new_callable=AsyncMock
+    ):
+        handle.side_effect = worker.PermanentModerationError(
+            'Invalid event'
+        )
+
+        with pytest.raises(RuntimeError, match='DLQ unavailable'):
+            asyncio.run(
+                worker.process_message(producer, kafka_message(event))
+            )
+
+
+def test_monitor_alert_for_old_pending_task(moderation_records):
+    """Pending task older than ten minutes must trigger an alert."""
+    from jobs import moderation_monitor as monitor
+
+    task_id = create_task(moderation_records['item_id'])
+
+    async def make_task_old_and_collect():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            await conn.execute(
+                """
+                UPDATE moderation_results
+                SET created_at = now() - interval '11 minutes'
+                WHERE id = $1
+                """,
+                task_id,
+            )
+        finally:
+            await conn.close()
+
+        return await monitor.collect_metrics()
+
+    metrics = asyncio.run(make_task_old_and_collect())
+
+    assert metrics['pending_count'] >= 1
+    assert metrics['oldest_pending_seconds'] >= 600
+    assert metrics['alert'] is True
