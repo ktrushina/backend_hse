@@ -45,7 +45,7 @@ async def async_predict(
 @router.get('/moderation_result/{task_id}', response_model=ModerationResult,
             responses=ERRORS)
 async def moderation_result(
-    task_id: int = Path(ge=0),
+    task_id: int = Path(ge=0, le=2_147_483_647),
     conn: asyncpg.Connection = Depends(get_db_connection),
 ) -> ModerationResult:
     try:

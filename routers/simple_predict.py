@@ -31,7 +31,7 @@ router = APIRouter()
 
 async def simple_predict(
     background_tasks: BackgroundTasks,
-    item_id: int = Query(ge=0),
+    item_id: int = Query(ge=0, le=2_147_483_647),
     service: PredictionService = Depends(get_prediction_service),
     conn: asyncpg.Connection = Depends(get_db_connection),
 ) -> bool:

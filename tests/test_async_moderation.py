@@ -144,7 +144,7 @@ def test_invalid_task_id(identifier):
 
 
 def test_unknown_task_id():
-    assert client.get('/moderation_result/922337203685477580').status_code == 404
+    assert client.get('/moderation_result/2147483647').status_code == 404
 
 
 def test_relay_publishes_once_and_marks(moderation_records):
@@ -418,3 +418,15 @@ def test_monitor_alert_for_old_pending_task(moderation_records):
     assert metrics['pending_count'] >= 1
     assert metrics['oldest_pending_seconds'] >= 600
     assert metrics['alert'] is True
+
+
+@pytest.mark.parametrize('bad_id', [2_147_483_648, 10**30])
+def test_async_predict_rejects_postgres_integer_overflow(bad_id):
+    response = client.post('/async_predict', json={'item_id': bad_id})
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize('bad_id', [2_147_483_648, 10**30])
+def test_moderation_result_rejects_postgres_integer_overflow(bad_id):
+    response = client.get(f'/moderation_result/{bad_id}')
+    assert response.status_code == 400

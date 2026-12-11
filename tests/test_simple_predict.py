@@ -71,6 +71,8 @@ def test_simple_predict(db_records, verified, images, expected):
         {"item_id": "abc"},
         {"item_id": "1.5"},
         {"item_id": "-1"},
+        {"item_id": "2147483648"},  # overflow INTEGER in PostgreSQL
+        {"item_id": "999999999999999999999999999999"},
     ],
 )
 def test_invalid_item_id(params):
@@ -140,3 +142,9 @@ def test_database_connection_error():
         "detail": "Prediction failed"
     }
 
+
+
+def test_max_postgres_integer_is_valid_but_missing(missing_ids):
+    """The upper INTEGER boundary passes validation and returns 404 if absent."""
+    response = client.post("/simple_predict", params={"item_id": 2_147_483_647})
+    assert response.status_code == 404

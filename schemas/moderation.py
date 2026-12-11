@@ -5,7 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class AsyncPredictionRequest(BaseModel):
     model_config = ConfigDict(strict=True)
-    item_id: int = Field(ge=0)
+    item_id: int = Field(ge=0, le=2_147_483_647)
 
 
 class TaskCreated(BaseModel):
