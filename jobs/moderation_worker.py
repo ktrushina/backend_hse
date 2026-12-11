@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import random
+import signal
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -181,26 +182,66 @@ async def process_message(producer: AIOKafkaProducer, msg,
         return False
 
 
-async def main():
+async def main() -> int:
+    """Finish the in-flight message on SIGINT/SIGTERM before exiting normally.
+
+    We do not cancel process_message on a shutdown request. Polling with a timeout
+    allows an idle worker to notice a signal without needing a new Kafka message.
+    """
     logging.basicConfig(level=logging.INFO)
-    while True:
-        consumer = new_consumer()
-        producer = new_producer()
+    stop_requested = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed_signals = []
+    for signum in (signal.SIGINT, signal.SIGTERM):
         try:
-            await producer.start()
-            await consumer.start()
-            async for msg in consumer:
-                await process_message(producer, msg)
-                await consumer.commit()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception('Worker failed, reconnecting without acknowledging failed message')
-            await asyncio.sleep(5)
-        finally:
-            await consumer.stop()
-            await producer.stop()
+            loop.add_signal_handler(signum, stop_requested.set)
+            installed_signals.append(signum)
+        except (NotImplementedError, RuntimeError):
+            logger.warning('Signal handler unavailable for %s', signum)
+
+    try:
+        while not stop_requested.is_set():
+            consumer = new_consumer()
+            producer = new_producer()
+            try:
+                await producer.start()
+                await consumer.start()
+                logger.info('Moderation worker started (group=moderation-worker)')
+
+                while not stop_requested.is_set():
+                    # No new work is started after a shutdown request. If a signal
+                    # arrives during processing, we still finish and commit.
+                    try:
+                        msg = await asyncio.wait_for(consumer.getone(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        continue
+                    await process_message(producer, msg)
+                    await consumer.commit()
+                    logger.info('Committed %s[%s] offset %s',
+                                msg.topic, msg.partition, msg.offset)
+                logger.info('Shutdown requested; current message finished')
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception('Worker failed; uncommitted message can be retried')
+                if stop_requested.is_set():
+                    # Do not silently report successful graceful processing when
+                    # the in-flight task/commit was actually unsuccessful.
+                    return 1
+                try:
+                    await asyncio.wait_for(stop_requested.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+            finally:
+                try:
+                    await consumer.stop()
+                finally:
+                    await producer.stop()
+        return 0
+    finally:
+        for signum in installed_signals:
+            loop.remove_signal_handler(signum)
 
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

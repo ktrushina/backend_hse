@@ -1,2 +1,6 @@
 # Every 5 minutes. Replace /ABSOLUTE/PATH/TO/backend_hse with the real path.
 */5 * * * * cd /ABSOLUTE/PATH/TO/backend_hse && mkdir -p logs && /ABSOLUTE/PATH/TO/backend_hse/.venv/bin/python -m jobs.moderation_monitor >> /ABSOLUTE/PATH/TO/backend_hse/logs/cron.log 2>&1
+
+# Bonus 1: every day at 03:00, clean published outbox events (>1 day)
+# and processed_events (>7 days); PostgreSQL advisory lock prevents overlap.
+0 3 * * * cd /ABSOLUTE/PATH/TO/backend_hse && mkdir -p logs && /ABSOLUTE/PATH/TO/backend_hse/.venv/bin/python -m jobs.outbox_cleanup >> /ABSOLUTE/PATH/TO/backend_hse/logs/outbox_cleanup.log 2>&1
