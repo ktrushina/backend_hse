@@ -1,0 +1,329 @@
+"""Homework 4: HTTP, SQL atomicity, relay, deduplication and DLQ tests.
+
+Requires the same PostgreSQL fixture as homework 3; Kafka is mocked.
+"""
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
+
+import asyncpg
+import pytest
+from fastapi.testclient import TestClient
+
+from main import app
+from repositories.database import DATABASE_URL
+from jobs import audit, moderation_worker as worker, outbox_relay
+from repositories.moderation import ModerationRepository
+
+client = TestClient(app)
+
+
+@pytest.fixture
+def moderation_records(db_records):
+    """Clean up every moderation event before db_records removes the item."""
+    item_id = db_records['item_id']
+    yield db_records
+
+    async def cleanup():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            # Include event IDs in processed_events to make repeat runs independent.
+            event_ids = await conn.fetch(
+                '''SELECT event_id FROM outbox
+                   WHERE (payload->>'item_id')::INTEGER = $1''', item_id,
+            )
+            if event_ids:
+                await conn.execute(
+                    'DELETE FROM processed_events WHERE event_id = ANY($1::UUID[])',
+                    [row['event_id'] for row in event_ids],
+                )
+            await conn.execute(
+                "DELETE FROM outbox WHERE (payload->>'item_id')::INTEGER = $1", item_id,
+            )
+            await conn.execute('DELETE FROM moderation_results WHERE item_id = $1', item_id)
+        finally:
+            await conn.close()
+
+    asyncio.run(cleanup())
+
+
+def create_task(item_id):
+    response = client.post('/async_predict', json={'item_id': item_id})
+    assert response.status_code == 202, response.text
+    return response.json()['task_id']
+
+
+def test_async_predict_creates_task_and_event(moderation_records):
+    task_id = create_task(moderation_records['item_id'])
+
+    async def inspect():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            task = await conn.fetchrow('SELECT * FROM moderation_results WHERE id = $1', task_id)
+            event = await conn.fetchrow(
+                "SELECT * FROM outbox WHERE (payload->>'task_id')::BIGINT = $1", task_id
+            )
+            return task, event
+        finally:
+            await conn.close()
+
+    task, event = asyncio.run(inspect())
+    assert task['status'] == 'pending'
+    assert task['is_violation'] is None
+    assert event['topic'] == 'moderation.requests'
+    assert event['key'] == str(moderation_records['item_id'])
+    assert json.loads(event['payload'])['task_id'] == task_id
+    assert event['published_at'] is None
+
+
+@pytest.mark.parametrize('body', [None, {}, {'item_id': -1}, {'item_id': '12'},
+                                  {'item_id': 2.5}, {'item_id': True}])
+def test_async_predict_invalid_body(body):
+    response = client.post('/async_predict', json=body)
+    assert response.status_code == 400
+
+
+def test_async_predict_missing_item(missing_ids):
+    response = client.post('/async_predict', json={'item_id': missing_ids['item_id']})
+    assert response.status_code == 404
+
+
+def test_outbox_failure_rolls_back_task(moderation_records):
+    item_id = moderation_records['item_id']
+    with patch.object(ModerationRepository, 'create_event', new_callable=AsyncMock) as mock:
+        mock.side_effect = RuntimeError('outbox unavailable')
+        response = client.post('/async_predict', json={'item_id': item_id})
+    assert response.status_code == 500
+
+    async def count():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            return await conn.fetchval(
+                'SELECT count(*) FROM moderation_results WHERE item_id = $1', item_id
+            )
+        finally:
+            await conn.close()
+
+    assert asyncio.run(count()) == 0
+
+
+@pytest.mark.parametrize('status,violation,error', [
+    ('pending', None, None),
+    ('completed', True, None),
+    ('failed', None, 'model error'),
+])
+def test_moderation_result_all_states(moderation_records, status, violation, error):
+    task_id = create_task(moderation_records['item_id'])
+
+    async def update():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            if status != 'pending':
+                await conn.execute(
+                    '''UPDATE moderation_results SET status = $2, is_violation = $3,
+                       error_message = $4, processed_at = now() WHERE id = $1''',
+                    task_id, status, violation, error,
+                )
+        finally:
+            await conn.close()
+
+    asyncio.run(update())
+    response = client.get(f'/moderation_result/{task_id}')
+    assert response.status_code == 200
+    assert response.json() == {
+        'task_id': task_id, 'status': status,
+        'is_violation': violation, 'error_message': error,
+    }
+
+
+@pytest.mark.parametrize('identifier', ['abc', '-1', '1.5'])
+def test_invalid_task_id(identifier):
+    assert client.get(f'/moderation_result/{identifier}').status_code == 400
+
+
+def test_unknown_task_id():
+    assert client.get('/moderation_result/922337203685477580').status_code == 404
+
+
+def test_relay_publishes_once_and_marks(moderation_records):
+    create_task(moderation_records['item_id'])
+    producer = SimpleNamespace(send_and_wait=AsyncMock())
+    first = asyncio.run(outbox_relay.publish_batch(producer))
+    assert first >= 1
+    assert producer.send_and_wait.await_count >= 1
+    count = producer.send_and_wait.await_count
+    second = asyncio.run(outbox_relay.publish_batch(producer))
+    assert second == 0
+    assert producer.send_and_wait.await_count == count
+
+
+def test_worker_same_event_only_predicts_once(moderation_records):
+    task_id = create_task(moderation_records['item_id'])
+    async def get_event_id():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            return await conn.fetchval(
+                "SELECT event_id FROM outbox WHERE (payload->>'task_id')::BIGINT = $1",
+                task_id,
+            )
+        finally:
+            await conn.close()
+    event = {'event_id': str(asyncio.run(get_event_id())), 'task_id': task_id,
+             'item_id': moderation_records['item_id'], 'created_at': '2026-01-01T00:00:00Z'}
+    service = SimpleNamespace(predict=Mock(return_value=True))
+    assert asyncio.run(worker.handle_event(event, service)) is True
+    assert asyncio.run(worker.handle_event(event, service)) is False
+    service.predict.assert_called_once()
+    response = client.get(f'/moderation_result/{task_id}')
+    assert response.json()['status'] == 'completed'
+    assert response.json()['is_violation'] is True
+
+
+def test_retry_twice_then_success():
+    error = worker.TemporaryModerationError('temporary')
+    with patch.object(worker, 'handle_event', new_callable=AsyncMock) as handle, \
+         patch.object(worker.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+        handle.side_effect = [error, error, True]
+        result, attempts = asyncio.run(worker.handle_with_retry({'task_id': 1}))
+    assert (result, attempts) == (True, 3)
+    assert sleep.await_count == 2
+
+
+@pytest.mark.parametrize('attempt', [0, 1, 2, 3, 10, 30])
+def test_backoff_within_bounds(attempt):
+    with patch.object(worker.random, 'uniform', return_value=worker.JITTER):
+        actual = worker.backoff_delay(attempt)
+    expected_base = min(worker.BASE_DELAY * 2 ** attempt, worker.MAX_DELAY)
+    assert expected_base <= actual <= expected_base + worker.JITTER
+
+
+def test_backoff_grows_until_cap():
+    with patch.object(worker.random, 'uniform', return_value=0):
+        values = [worker.backoff_delay(i) for i in range(7)]
+    assert values == sorted(values)
+    assert values[-1] == worker.MAX_DELAY
+
+
+def kafka_message(event):
+    return SimpleNamespace(
+        value=json.dumps(event).encode(), key=str(event.get('item_id', '')).encode(),
+        topic='moderation.requests', partition=0, offset=123,
+    )
+
+
+def test_permanent_failure_goes_to_dlq_without_retry(moderation_records):
+    task_id = create_task(moderation_records['item_id'])
+    event = {'event_id': str(uuid4()), 'task_id': task_id,
+             'item_id': moderation_records['item_id'], 'created_at': '2026-01-01T00:00:00Z'}
+    producer = SimpleNamespace(send_and_wait=AsyncMock())
+    with patch.object(worker, 'handle_with_retry', new_callable=AsyncMock) as handle:
+        handle.side_effect = worker.PermanentModerationError('deleted item')
+        asyncio.run(worker.process_message(producer, kafka_message(event)))
+    assert handle.await_count == 1
+    assert producer.send_and_wait.await_count == 1
+    assert producer.send_and_wait.await_args.args[0] == 'moderation.requests.dlq'
+    assert producer.send_and_wait.await_args.kwargs['value']['attempts'] == 1
+    assert client.get(f'/moderation_result/{task_id}').json()['status'] == 'failed'
+
+
+def test_exhausted_retries_go_to_dlq(moderation_records):
+    task_id = create_task(moderation_records['item_id'])
+    event = {'event_id': str(uuid4()), 'task_id': task_id,
+             'item_id': moderation_records['item_id'], 'created_at': '2026-01-01T00:00:00Z'}
+    producer = SimpleNamespace(send_and_wait=AsyncMock())
+    with patch.object(worker, 'handle_event', new_callable=AsyncMock) as handle, \
+         patch.object(worker.asyncio, 'sleep', new_callable=AsyncMock):
+        handle.side_effect = worker.TemporaryModerationError('db down')
+        asyncio.run(worker.process_message(producer, kafka_message(event)))
+    assert handle.await_count == 3
+    assert producer.send_and_wait.await_args.kwargs['value']['attempts'] == 3
+    assert client.get(f'/moderation_result/{task_id}').json()['status'] == 'failed'
+
+
+def test_audit_for_simple_predict(moderation_records, tmp_path, monkeypatch):
+    target = tmp_path / 'predictions.jsonl'
+    monkeypatch.setattr(audit, 'AUDIT_FILE', target)
+    response = client.post('/simple_predict', params={'item_id': moderation_records['item_id']})
+    assert response.status_code == 200
+    record = json.loads(target.read_text().splitlines()[0])
+    assert record['item_id'] == moderation_records['item_id']
+    assert record['endpoint'] == '/simple_predict'
+    assert record['result'] is True
+
+
+def test_audit_failure_does_not_change_api_result(moderation_records, monkeypatch, tmp_path):
+    # Opening an existing directory as a file raises OSError.
+    monkeypatch.setattr(audit, 'AUDIT_FILE', tmp_path)
+    response = client.post('/simple_predict', params={'item_id': moderation_records['item_id']})
+    assert response.status_code == 200
+
+
+def test_audit_for_predict(tmp_path, monkeypatch):
+    target = tmp_path / 'predict.jsonl'
+    monkeypatch.setattr(audit, 'AUDIT_FILE', target)
+    response = client.post('/predict', json={
+        'seller_id': 10, 'is_verified_seller': True, 'item_id': 7,
+        'name': 'Chair', 'description': 'A chair', 'category': 3, 'images_qty': 0,
+    })
+    assert response.status_code == 200
+    record = json.loads(target.read_text().splitlines()[0])
+    assert record['endpoint'] == '/predict'
+    assert record['result'] is False
+
+
+def test_dlq_failure_is_not_swallowed(moderation_records):
+    task_id = create_task(moderation_records['item_id'])
+    event = {'event_id': str(uuid4()), 'task_id': task_id,
+             'item_id': moderation_records['item_id'], 'created_at': '2026-01-01T00:00:00Z'}
+    producer = SimpleNamespace(send_and_wait=AsyncMock(side_effect=RuntimeError('Kafka down')))
+    with patch.object(worker, 'handle_with_retry', new_callable=AsyncMock) as handle:
+        handle.side_effect = worker.PermanentModerationError('invalid task')
+        with pytest.raises(RuntimeError, match='Kafka down'):
+            asyncio.run(worker.process_message(producer, kafka_message(event)))
+
+
+def test_monitor_writes_db_error(tmp_path, monkeypatch):
+    from jobs import moderation_monitor as monitor
+    target = tmp_path / 'monitor.jsonl'
+    monkeypatch.setattr(monitor, 'LOG_FILE', target)
+    with patch.object(monitor, 'collect_metrics', new_callable=AsyncMock) as collect:
+        collect.side_effect = ConnectionError('PostgreSQL unavailable')
+        result = asyncio.run(monitor.run_once())
+    assert result['ok'] is False
+    assert 'PostgreSQL unavailable' in result['error']
+    assert json.loads(target.read_text())['ok'] is False
+
+
+def test_openapi_documents_actual_response_codes():
+    schema = app.openapi()['paths']
+    assert set(schema['/predict']['post']['responses']) == {'200', '400', '500'}
+    assert set(schema['/simple_predict']['post']['responses']) == {'200', '400', '404', '500'}
+    assert set(schema['/async_predict']['post']['responses']) == {'202', '400', '404', '500'}
+    assert set(schema['/moderation_result/{task_id}']['get']['responses']) == {'200', '400', '404', '500'}
+
+
+def test_worker_temporary_model_errors_then_completes(moderation_records):
+    """Full DB transaction is rolled back on each transient inference failure."""
+    task_id = create_task(moderation_records['item_id'])
+    async def get_event_id():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            return await conn.fetchval(
+                "SELECT event_id FROM outbox WHERE (payload->>'task_id')::BIGINT = $1", task_id
+            )
+        finally:
+            await conn.close()
+    event = {'event_id': str(asyncio.run(get_event_id())), 'task_id': task_id,
+             'item_id': moderation_records['item_id'], 'created_at': '2026-01-01T00:00:00Z'}
+    model = SimpleNamespace(predict=Mock(side_effect=[RuntimeError('busy'),
+                                                    RuntimeError('busy'), False]))
+    with patch.object(worker.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+        result, attempts = asyncio.run(worker.handle_with_retry(event, model))
+    assert (result, attempts) == (True, 3)
+    assert model.predict.call_count == 3
+    assert sleep.await_count == 2
+    completed = client.get(f'/moderation_result/{task_id}').json()
+    assert completed['status'] == 'completed'
+    assert completed['is_violation'] is False

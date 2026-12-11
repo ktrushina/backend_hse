@@ -1,5 +1,6 @@
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from jobs.audit import write_prediction
 
 from repositories.database import get_db_connection
 from repositories.items import ItemRepository
@@ -29,6 +30,7 @@ router = APIRouter()
 )
 
 async def simple_predict(
+    background_tasks: BackgroundTasks,
     item_id: int = Query(ge=0),
     service: PredictionService = Depends(get_prediction_service),
     conn: asyncpg.Connection = Depends(get_db_connection),
@@ -59,7 +61,9 @@ async def simple_predict(
         )
 
         # Используем бизнес-логику первого ДЗ
-        return service.predict(request)
+        result = service.predict(request)
+        background_tasks.add_task(write_prediction, item_id, result, "/simple_predict")
+        return result
 
     except HTTPException:
         raise

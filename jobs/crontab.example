@@ -1,0 +1,2 @@
+# Every 5 minutes. Replace /ABSOLUTE/PATH/TO/backend_hse with the real path.
+*/5 * * * * cd /ABSOLUTE/PATH/TO/backend_hse && mkdir -p logs && /ABSOLUTE/PATH/TO/backend_hse/.venv/bin/python -m jobs.moderation_monitor >> /ABSOLUTE/PATH/TO/backend_hse/logs/cron.log 2>&1
