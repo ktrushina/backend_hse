@@ -18,14 +18,16 @@ from jobs import audit, moderation_worker as worker, outbox_relay
 from repositories.moderation import ModerationRepository
 
 client = TestClient(app)
+real_inference_delay = worker.inference_delay
 @pytest.fixture(autouse=True)
 def mock_worker_inference_delay(monkeypatch):
     """Disable artificial inference delay in tests."""
 
-    async def no_delay(seconds):
+    async def no_delay():
         return None
 
-    monkeypatch.setattr(worker.asyncio, "sleep", no_delay)
+    monkeypatch.setattr(worker, "inference_delay", no_delay)
+
 
 
 @pytest.fixture
@@ -337,9 +339,16 @@ def test_worker_temporary_model_errors_then_completes(moderation_records):
                 worker.handle_with_retry(event, model)
             )
 
+
     assert (result, attempts) == (True, 3)
     assert model.predict.call_count == 3
     assert sleep.await_count == 2
+
+    # Check that the final prediction was saved correctly.
+    completed = client.get(f'/moderation_result/{task_id}').json()
+    assert completed['status'] == 'completed'
+    assert completed['is_violation'] is False
+
 
 
 
@@ -505,6 +514,8 @@ def test_worker_does_not_predict_closed_item(moderation_records):
     service.predict.assert_not_called()
 
 
+
+
 def test_inference_delay_range():
     """Inference delay must be between 0.1 and 6 seconds."""
 
@@ -519,12 +530,14 @@ def test_inference_delay_range():
                 "sleep",
                 new_callable=AsyncMock,
             ) as sleep:
-                await worker.inference_delay()
+                await real_inference_delay()
 
         random_uniform.assert_called_once_with(0.1, 6.0)
         sleep.assert_awaited_once_with(2.5)
 
     asyncio.run(check())
+
+
 
 
 
