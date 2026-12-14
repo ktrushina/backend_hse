@@ -8,6 +8,7 @@ from repositories.database import DATABASE_URL
 from repositories.items import ItemRepository
 from repositories.users import UserRepository
 
+pytestmark = pytest.mark.integration
 
 def test_create_and_read_records(db_records):
     """Проверяем созданные фикстурой записи в обеих таблицах."""

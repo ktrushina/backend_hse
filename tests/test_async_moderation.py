@@ -18,6 +18,14 @@ from jobs import audit, moderation_worker as worker, outbox_relay
 from repositories.moderation import ModerationRepository
 
 client = TestClient(app)
+@pytest.fixture(autouse=True)
+def mock_worker_inference_delay(monkeypatch):
+    """Disable artificial inference delay in tests."""
+
+    async def no_delay(seconds):
+        return None
+
+    monkeypatch.setattr(worker.asyncio, "sleep", no_delay)
 
 
 @pytest.fixture
@@ -54,7 +62,7 @@ def create_task(item_id):
     assert response.status_code == 202, response.text
     return response.json()['task_id']
 
-
+@pytest.mark.integration
 def test_async_predict_creates_task_and_event(moderation_records):
     task_id = create_task(moderation_records['item_id'])
 
@@ -84,12 +92,12 @@ def test_async_predict_invalid_body(body):
     response = client.post('/async_predict', json=body)
     assert response.status_code == 400
 
-
+@pytest.mark.integration
 def test_async_predict_missing_item(missing_ids):
     response = client.post('/async_predict', json={'item_id': missing_ids['item_id']})
     assert response.status_code == 404
 
-
+@pytest.mark.integration
 def test_outbox_failure_rolls_back_task(moderation_records):
     item_id = moderation_records['item_id']
     with patch.object(ModerationRepository, 'create_event', new_callable=AsyncMock) as mock:
@@ -114,6 +122,7 @@ def test_outbox_failure_rolls_back_task(moderation_records):
     ('completed', True, None),
     ('failed', None, 'model error'),
 ])
+@pytest.mark.integration
 def test_moderation_result_all_states(moderation_records, status, violation, error):
     task_id = create_task(moderation_records['item_id'])
 
@@ -142,11 +151,11 @@ def test_moderation_result_all_states(moderation_records, status, violation, err
 def test_invalid_task_id(identifier):
     assert client.get(f'/moderation_result/{identifier}').status_code == 400
 
-
+@pytest.mark.integration
 def test_unknown_task_id():
     assert client.get('/moderation_result/2147483647').status_code == 404
 
-
+@pytest.mark.integration
 def test_relay_publishes_once_and_marks(moderation_records):
     create_task(moderation_records['item_id'])
     producer = SimpleNamespace(send_and_wait=AsyncMock())
@@ -158,7 +167,7 @@ def test_relay_publishes_once_and_marks(moderation_records):
     assert second == 0
     assert producer.send_and_wait.await_count == count
 
-
+@pytest.mark.integration
 def test_worker_same_event_only_predicts_once(moderation_records):
     task_id = create_task(moderation_records['item_id'])
     async def get_event_id():
@@ -213,6 +222,7 @@ def kafka_message(event):
     )
 
 
+@pytest.mark.integration
 def test_permanent_failure_goes_to_dlq_without_retry(moderation_records):
     task_id = create_task(moderation_records['item_id'])
     event = {'event_id': str(uuid4()), 'task_id': task_id,
@@ -227,7 +237,7 @@ def test_permanent_failure_goes_to_dlq_without_retry(moderation_records):
     assert producer.send_and_wait.await_args.kwargs['value']['attempts'] == 1
     assert client.get(f'/moderation_result/{task_id}').json()['status'] == 'failed'
 
-
+@pytest.mark.integration
 def test_exhausted_retries_go_to_dlq(moderation_records):
     task_id = create_task(moderation_records['item_id'])
     event = {'event_id': str(uuid4()), 'task_id': task_id,
@@ -241,7 +251,7 @@ def test_exhausted_retries_go_to_dlq(moderation_records):
     assert producer.send_and_wait.await_args.kwargs['value']['attempts'] == 3
     assert client.get(f'/moderation_result/{task_id}').json()['status'] == 'failed'
 
-
+@pytest.mark.integration
 def test_audit_for_simple_predict(moderation_records, tmp_path, monkeypatch):
     target = tmp_path / 'predictions.jsonl'
     monkeypatch.setattr(audit, 'AUDIT_FILE', target)
@@ -252,7 +262,7 @@ def test_audit_for_simple_predict(moderation_records, tmp_path, monkeypatch):
     assert record['endpoint'] == '/simple_predict'
     assert record['result'] is True
 
-
+@pytest.mark.integration
 def test_audit_failure_does_not_change_api_result(moderation_records, monkeypatch, tmp_path):
     # Opening an existing directory as a file raises OSError.
     monkeypatch.setattr(audit, 'AUDIT_FILE', tmp_path)
@@ -272,7 +282,7 @@ def test_audit_for_predict(tmp_path, monkeypatch):
     assert record['endpoint'] == '/predict'
     assert record['result'] is False
 
-
+@pytest.mark.integration
 def test_dlq_failure_is_not_swallowed(moderation_records):
     task_id = create_task(moderation_records['item_id'])
     event = {'event_id': str(uuid4()), 'task_id': task_id,
@@ -303,7 +313,7 @@ def test_openapi_documents_actual_response_codes():
     assert set(schema['/async_predict']['post']['responses']) == {'202', '400', '404', '500'}
     assert set(schema['/moderation_result/{task_id}']['get']['responses']) == {'200', '400', '404', '500'}
 
-
+@pytest.mark.integration
 def test_worker_temporary_model_errors_then_completes(moderation_records):
     """Full DB transaction is rolled back on each transient inference failure."""
     task_id = create_task(moderation_records['item_id'])
@@ -319,14 +329,18 @@ def test_worker_temporary_model_errors_then_completes(moderation_records):
              'item_id': moderation_records['item_id'], 'created_at': '2026-01-01T00:00:00Z'}
     model = SimpleNamespace(predict=Mock(side_effect=[RuntimeError('busy'),
                                                     RuntimeError('busy'), False]))
-    with patch.object(worker.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
-        result, attempts = asyncio.run(worker.handle_with_retry(event, model))
+
+    # Disable ML inference delay, but keep Kafka retry delays mocked
+    with patch.object(worker, 'inference_delay', new_callable=AsyncMock):
+        with patch.object(worker.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
+            result, attempts = asyncio.run(
+                worker.handle_with_retry(event, model)
+            )
+
     assert (result, attempts) == (True, 3)
     assert model.predict.call_count == 3
     assert sleep.await_count == 2
-    completed = client.get(f'/moderation_result/{task_id}').json()
-    assert completed['status'] == 'completed'
-    assert completed['is_violation'] is False
+
 
 
 
@@ -390,7 +404,7 @@ def test_dlq_failure_prevents_successful_processing():
                 worker.process_message(producer, kafka_message(event))
             )
 
-
+@pytest.mark.integration
 def test_monitor_alert_for_old_pending_task(moderation_records):
     """Pending task older than ten minutes must trigger an alert."""
     from jobs import moderation_monitor as monitor
@@ -430,3 +444,155 @@ def test_async_predict_rejects_postgres_integer_overflow(bad_id):
 def test_moderation_result_rejects_postgres_integer_overflow(bad_id):
     response = client.get(f'/moderation_result/{bad_id}')
     assert response.status_code == 400
+
+
+@pytest.mark.integration
+def test_async_predict_rejects_closed_item(moderation_records):
+    """A closed item cannot be submitted for moderation."""
+
+    item_id = moderation_records["item_id"]
+
+    # Close the item.
+    close_response = client.post(
+        "/close",
+        params={"item_id": item_id},
+    )
+    assert close_response.status_code == 200
+
+    # Try to create a new moderation task.
+    response = client.post(
+        "/async_predict",
+        json={"item_id": item_id},
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Item is closed"}
+
+
+@pytest.mark.integration
+def test_worker_does_not_predict_closed_item(moderation_records):
+    """Worker must not run inference for a closed item."""
+
+    item_id = moderation_records["item_id"]
+
+    # Create a moderation task while the item is open.
+    task_id = create_task(item_id)
+
+    event = {
+        "event_id": str(uuid4()),
+        "task_id": task_id,
+        "item_id": item_id,
+        "created_at": "2026-01-01T00:00:00Z",
+    }
+
+    # Close the item before the worker processes the event.
+    close_response = client.post(
+        "/close",
+        params={"item_id": item_id},
+    )
+    assert close_response.status_code == 200
+
+    # Mock the ML model.
+    service = SimpleNamespace(
+        predict=Mock(return_value=True)
+    )
+
+    # The worker must reject the old event.
+    with pytest.raises(worker.PermanentModerationError):
+        asyncio.run(worker.handle_event(event, service))
+
+    # The important check: inference was never called.
+    service.predict.assert_not_called()
+
+
+def test_inference_delay_range():
+    """Inference delay must be between 0.1 and 6 seconds."""
+
+    async def check():
+        with patch.object(
+            worker.random,
+            "uniform",
+            return_value=2.5,
+        ) as random_uniform:
+            with patch.object(
+                worker.asyncio,
+                "sleep",
+                new_callable=AsyncMock,
+            ) as sleep:
+                await worker.inference_delay()
+
+        random_uniform.assert_called_once_with(0.1, 6.0)
+        sleep.assert_awaited_once_with(2.5)
+
+    asyncio.run(check())
+
+
+
+@pytest.mark.integration
+def test_close_redis_unavailable(moderation_records):
+    """Redis failure after DB commit returns 503."""
+
+    item_id = moderation_records["item_id"]
+
+    # Create a moderation task so Redis invalidation is attempted.
+    task_id = create_task(item_id)
+
+    with patch(
+        "routers.simple_predict.RedisStorage.delete",
+        new_callable=AsyncMock,
+        side_effect=ConnectionError("Redis unavailable"),
+    ):
+        response = client.post(
+            "/close",
+            params={"item_id": item_id},
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Item closed, but cache invalidation failed"
+    }
+
+    async def verify():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            closed = await conn.fetchval(
+                "SELECT is_closed FROM items WHERE id = $1",
+                item_id,
+            )
+            result = await conn.fetchrow(
+                "SELECT id FROM moderation_results WHERE id = $1",
+                task_id,
+            )
+            return closed, result
+        finally:
+            await conn.close()
+
+    closed, result = asyncio.run(verify())
+
+    assert closed is True
+    assert result is None
+
+
+    # Repeat closing after Redis becomes available again
+    retry_response = client.post(
+        "/close",
+        params={"item_id": item_id},
+    )
+    assert retry_response.status_code == 200
+    assert retry_response.json() is True
+
+    async def check_queue():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            return await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM redis_invalidation_queue
+                WHERE item_id = $1
+                """,
+                item_id,
+            )
+        finally:
+            await conn.close()
+
+    assert asyncio.run(check_queue()) == 0

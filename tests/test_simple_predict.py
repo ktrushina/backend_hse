@@ -44,6 +44,8 @@ async def update_records(user_id, item_id, verified, images):
         (False, 3, False),
     ],
 )
+
+@pytest.mark.integration
 def test_simple_predict(db_records, verified, images, expected):
     """Проверяем разные варианты предсказания."""
     asyncio.run(
@@ -63,7 +65,6 @@ def test_simple_predict(db_records, verified, images, expected):
     assert response.status_code == 200
     assert response.json() is expected
 
-
 @pytest.mark.parametrize(
     "params",
     [
@@ -80,7 +81,7 @@ def test_invalid_item_id(params):
     response = client.post("/simple_predict", params=params)
     assert response.status_code == 400
 
-
+@pytest.mark.integration
 def test_item_not_found(missing_ids):
     """Проверяем несуществующее объявление."""
 
@@ -94,7 +95,7 @@ def test_item_not_found(missing_ids):
         "detail": "Item not found"
     }
 
-
+@pytest.mark.integration
 def test_prediction_error_returns_500(db_records):
     """Проверяем ошибку внутри сервиса предсказания."""
 
@@ -143,7 +144,7 @@ def test_database_connection_error():
     }
 
 
-
+@pytest.mark.integration
 def test_max_postgres_integer_is_valid_but_missing(missing_ids):
     """The upper INTEGER boundary passes validation and returns 404 if absent."""
     response = client.post("/simple_predict", params={"item_id": 2_147_483_647})

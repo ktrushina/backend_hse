@@ -16,11 +16,44 @@ from repositories.items import ItemRepository
 from schemas.predict import PredictionRequest
 from services.predict import PredictionService
 
+import os
+
+from redis.asyncio import Redis
+
+from repositories.redis_storage import RedisStorage
+
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 BASE_DELAY = 0.5
 MAX_DELAY = 10.0
 JITTER = 0.25
+
+async def inference_delay() -> None:
+    """Simulate inference latency from 0.1 to 6 seconds."""
+    await asyncio.sleep(random.uniform(0.1, 6.0))
+
+
+async def invalidate_result_cache(task_id: int) -> None:
+    """Remove a cached result after PostgreSQL data changes."""
+    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    client = Redis.from_url(
+        redis_url,
+        socket_connect_timeout=1,
+        socket_timeout=1,
+    )
+
+    try:
+        await RedisStorage(client).delete(task_id)
+    except Exception:
+        # Redis is an auxiliary storage. A temporary Redis failure
+        # must not turn a successfully completed task into a failed one.
+        logger.warning(
+            "Could not invalidate Redis cache for task %s",
+            task_id,
+            exc_info=True,
+        )
+    finally:
+        await client.aclose()
 
 
 class TemporaryModerationError(Exception):
@@ -62,6 +95,26 @@ async def handle_event(event: dict, service: PredictionService | None = None) ->
     try:
         try:
             async with conn.transaction():
+		                # Lock the item first, using the same lock order as /close.
+                item = await conn.fetchrow(
+                    """
+                    SELECT id, is_closed
+                    FROM items
+                    WHERE id = $1
+                    FOR UPDATE
+                    """,
+                    event['item_id'],
+                )
+
+                if item is None:
+                    raise PermanentModerationError(
+                        'Item not found'
+                    )
+
+                if item['is_closed']:
+                    raise PermanentModerationError(
+                        'Item is closed'
+                    )
                 task = await conn.fetchrow(
                     'SELECT id, item_id, status FROM moderation_results WHERE id = $1 FOR UPDATE',
                     event['task_id'],
@@ -85,12 +138,18 @@ async def handle_event(event: dict, service: PredictionService | None = None) ->
                 if row is None:
                     raise PermanentModerationError('Item was removed before moderation')
                 request = PredictionRequest(**dict(row))
+
+
                 try:
+                    await inference_delay()
                     violation = service.predict(request)
                 except PermanentModerationError:
                     raise
                 except Exception as exc:
-                    raise TemporaryModerationError('Prediction temporarily unavailable') from exc
+                    raise TemporaryModerationError(
+                        'Prediction temporarily unavailable'
+                    ) from exc
+
 
                 await conn.execute(
                     '''UPDATE moderation_results
@@ -99,12 +158,14 @@ async def handle_event(event: dict, service: PredictionService | None = None) ->
                        WHERE id = $1''',
                     event['task_id'], violation,
                 )
-                return True
+            await invalidate_result_cache(event['task_id'])
+            return True
         except asyncpg.PostgresError as exc:
-            raise TemporaryModerationError('Database operation failed') from exc
+            raise TemporaryModerationError(
+                'Database operation failed'
+            ) from exc
     finally:
         await conn.close()
-
 
 async def handle_with_retry(event: dict, service: PredictionService | None = None) -> tuple[bool, int]:
     """Return (newly_processed, attempts), retry transient failures only."""
@@ -119,19 +180,32 @@ async def handle_with_retry(event: dict, service: PredictionService | None = Non
     raise AssertionError('unreachable')
 
 
+
 async def mark_failed(task_id: int | None, error: Exception) -> None:
     if task_id is None:
         return
+
     conn = await asyncpg.connect(DATABASE_URL)
+
     try:
-        await conn.execute(
-            '''UPDATE moderation_results SET status = 'failed',
-                      is_violation = NULL, error_message = $2, processed_at = now()
-               WHERE id = $1 AND status = 'pending' ''',
-            task_id, str(error)[:2000],
+        updated = await conn.fetchval(
+            """UPDATE moderation_results
+               SET status = 'failed',
+                   is_violation = NULL,
+                   error_message = $2,
+                   processed_at = now()
+               WHERE id = $1 AND status = 'pending'
+               RETURNING id""",
+            task_id,
+            str(error)[:2000],
         )
     finally:
         await conn.close()
+
+    # Очищаем кэш, только если результат действительно изменился
+    if updated is not None:
+        await invalidate_result_cache(task_id)
+
 
 
 async def send_to_dlq(producer: AIOKafkaProducer, msg, error: Exception, attempts: int) -> None:
