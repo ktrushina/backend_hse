@@ -247,3 +247,100 @@ docker compose run --rm k6 run -e RATE=25 -e DURATION=45s /scripts/k6.js
 ![Графики нагрузки API во время прогона с RATE 1600](docs/load-grafana.jpg)
 
 ![Занятые соединения PostgreSQL достигают предела пула](docs/load-pool.jpg)
+
+## Бонус 1. Bulkhead и load shedding
+
+Один семафор на процесс API ограничивает параллельные вызовы модели из
+`/predict` и `/simple_predict`. По умолчанию доступно 32 слота
+(`MODEL_MAX_CONCURRENCY`), а ожидание ограничено 50 мс
+(`MODEL_QUEUE_TIMEOUT_S=0.05`). Если за это время слот не освободился, API
+возвращает `503` с `Retry-After: 1`. Попадание в кэш обходится без слота.
+`model_in_flight` показывает текущие вызовы модели, а `model_rejected_total` считает
+отказы при ожидании слота. Если запрос завершился по таймауту, слот
+освобождается после завершения работы модели в потоке.
+
+### Сравнение при нагрузке 850 RPS
+
+Два прогона по 40 секунд на том же локальном стенде, выше предела из основной
+части. В обоих прогонах задержка модели составляла 50–300 мс, инъекция ошибок
+была выключена, кэш предсказаний отключён, а k6 получил одинаковые настройки
+VU. p99 рассчитан только по завершённым ответам `200` нагрузочной фазы.
+В долю ошибок входят HTTP 5xx и сетевые ошибки завершённых запросов.
+Пропуски и прерванные итерации в конце фазы в эту долю не входят.
+
+| Сценарий | Успешных ответов | p99 успешных | Доля ошибок | Отказов семафора по Prometheus | Восстановление |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Без лимита | 16 560 | 1263 мс | 46,98% | 0 | 2,124 с |
+| 24 слота, ожидание до 50 мс | 4 442 | 1573 мс | 85,99% | 20 849 | 1,664 с |
+
+Восстановление — время от выключения нагрузочного потока до пяти подряд
+ответов `200` за 350 мс или быстрее. Между контрольными запросами k6 ждёт 200 мс.
+В этом эксперименте ограничение ускорило восстановление на 0,46 с и снизило
+медиану успешных ответов с 397 до 309 мс. При этом p99 успешных ответов вырос,
+а отказов стало больше. При 24 слотах и заданной высокой нагрузке механизм
+сократил объём работы ценой большей доли отказов.
+
+Для воспроизведения запустите API со следующими переменными окружения. Первый
+раз задайте `MODEL_MAX_CONCURRENCY=0`, затем перезапустите API со значением
+`24`. Перед прогонами выполните `python -m scripts.seed`.
+
+```bash
+MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_TIMEOUT_S=3 MODEL_FAILURE_RATE=0 \
+  MODEL_CACHE_ENABLED=0 MODEL_MAX_CONCURRENCY=0 MODEL_QUEUE_TIMEOUT_S=0.05 \
+  python -m uvicorn main:app --host 0.0.0.0 --log-config observability/logging.json
+```
+
+Для обоих запусков API команда k6 одинакова.
+
+```bash
+docker compose run --rm k6 run -e RATE=850 -e DURATION=40s \
+  -e PRE_ALLOCATED_VUS=350 -e MAX_VUS=1700 -e RECOVERY=1 /scripts/k6.js
+```
+
+При `RECOVERY=1` k6 останавливает нагрузочные итерации в конце заданного
+интервала и переходит к контрольным запросам. Результат восстановления
+появляется как `recovery_seconds`. При таком перегрузе k6 завершает прогон
+с ненулевым кодом из-за нарушенных SLO.
+
+## Бонус 2. Сквозной trace_id
+
+Миграция `V0005` добавляет `outbox.trace_id`. Выполните
+`pgmigrate -d db -t latest migrate` перед запуском. Поле допускает `NULL` для
+старых записей, которые relay по-прежнему может отправить.
+
+API принимает `X-Request-ID` и возвращает его в ответе. Для отсутствующего или
+некорректного ID создаётся новый. При постановке задачи идентификатор
+сохраняется в той же транзакции, что и запись outbox. Relay переносит его в
+заголовок Kafka `trace_id`. Воркер использует этот ID во время обработки,
+ретраев и подтверждения offset. В JSON-логах поле `trace_id` всегда присутствует.
+У сообщений о запуске процесса и старых событий без идентификатора его
+значение равно `null`. В лейблы метрик идентификаторы не добавляются.
+
+Создайте каталог `logs` и запустите по одной команде в каждом из трёх терминалов.
+
+```bash
+mkdir -p logs
+python -m uvicorn main:app --host 0.0.0.0 --log-config observability/logging.json > logs/api.jsonl 2>&1
+python -m jobs.outbox_relay > logs/relay.jsonl 2>&1
+python -m jobs.moderation_worker > logs/worker.jsonl 2>&1
+```
+
+Пример реального прогона. API вернул `202`, заголовок `X-Request-ID: bonus-trace-2f6e29075c48`
+и тело `{"task_id":131}`. Затем задача получила статус `completed`.
+
+```bash
+trace_id=bonus-trace-2f6e29075c48
+curl -i -X POST http://localhost:8000/async_predict \
+  -H 'Content-Type: application/json' \
+  -H "X-Request-ID: $trace_id" \
+  -d '{"item_id":2000000000}'
+grep -hF "$trace_id" logs/api.jsonl logs/relay.jsonl logs/worker.jsonl
+```
+
+По одной строке из каждого процесса.
+
+```jsonl
+{"timestamp": "2026-12-20T19:30:35.581926+00:00", "level": "INFO", "logger": "routers.async_predict", "trace_id": "bonus-trace-2f6e29075c48", "message": "Enqueued moderation task 131 for item 2000000000"}
+{"timestamp": "2026-12-20T19:30:36.271366+00:00", "level": "INFO", "logger": "moderation.relay", "trace_id": "bonus-trace-2f6e29075c48", "message": "Published moderation task 131 to Kafka"}
+{"timestamp": "2026-12-20T19:30:36.445806+00:00", "level": "INFO", "logger": "moderation.worker", "trace_id": "bonus-trace-2f6e29075c48", "message": "Moderation task 131: completed"}
+```

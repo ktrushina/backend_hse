@@ -69,6 +69,11 @@ MODEL_PREDICTION_DURATION = Histogram(
     ),
 )
 
+MODEL_IN_FLIGHT = Gauge("model_in_flight", "Active synchronous model calls")
+MODEL_REJECTED_TOTAL = Counter(
+    "model_rejected_total", "Synchronous model calls rejected by the bulkhead",
+)
+
 CACHE_REQUESTS_TOTAL = Counter(
     "cache_requests_total",
     "Total number of Redis cache requests by result",

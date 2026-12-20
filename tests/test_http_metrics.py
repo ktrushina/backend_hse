@@ -87,12 +87,13 @@ def test_unhandled_exception():
         before_errors = get_counter_value("GET", path, 500)
         before_in_flight = get_in_flight_value()
 
-        response = client.get(path)
+        response = client.get(path, headers={"X-Request-ID": "test-error-id"})
 
         after_errors = get_counter_value("GET", path, 500)
         after_in_flight = get_in_flight_value()
 
         assert response.status_code == 500
+        assert response.headers["X-Request-ID"] == "test-error-id"
 
         # The exception must be counted as a server error.
         assert after_errors - before_errors == 1

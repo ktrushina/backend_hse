@@ -5,12 +5,17 @@ from contextlib import asynccontextmanager
 
 import asyncpg
 
+import config
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+from observability.tracing import REQUEST_ID_HEADER, RequestTraceMiddleware, configure_logging
+from services.model_runner import ModelOverloaded
 
 from repositories.database import (
     DATABASE_URL,
@@ -41,6 +46,12 @@ async def lifespan(app: FastAPI):
     and close it on shutdown.
     """
 
+    configure_logging()
+    limit = config.MODEL_MAX_CONCURRENCY
+    if limit < 0 or config.MODEL_QUEUE_TIMEOUT_S < 0:
+        raise ValueError("Model concurrency and queue timeout must be nonnegative")
+    app.state.model_limiter = asyncio.Semaphore(limit) if limit else None
+
     app.state.db_pool = await asyncpg.create_pool(
         dsn=DATABASE_URL,
         min_size=DB_POOL_MIN_SIZE,
@@ -52,6 +63,7 @@ async def lifespan(app: FastAPI):
             app.state.redis = cache
             yield
     finally:
+        del app.state.model_limiter
         if hasattr(app.state, "redis"):
             del app.state.redis
         pool = app.state.db_pool
@@ -115,6 +127,26 @@ async def prometheus_middleware(request: Request, call_next):
         ).observe(duration)
 
         HTTP_IN_FLIGHT_REQUESTS.dec()
+
+
+app.add_middleware(RequestTraceMiddleware)
+
+
+@app.exception_handler(ModelOverloaded)
+async def model_overloaded(request: Request, exc: ModelOverloaded):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Model busy. Retry later."},
+        headers={"Retry-After": "1"},
+    )
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, exc: Exception):
+    # Starlette renders unhandled 500s outside user middleware.
+    trace_id = getattr(request.state, "trace_id", None)
+    headers = {REQUEST_ID_HEADER: trace_id} if trace_id else None
+    return PlainTextResponse("Internal Server Error", status_code=500, headers=headers)
 
 
 @app.get("/metrics", include_in_schema=False)

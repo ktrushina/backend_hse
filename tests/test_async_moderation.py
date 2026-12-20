@@ -6,7 +6,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
@@ -68,7 +68,13 @@ def create_task(item_id):
 
 @pytest.mark.integration
 def test_async_predict_creates_task_and_event(moderation_records):
-    task_id = create_task(moderation_records['item_id'])
+    response = client.post(
+        '/async_predict', json={'item_id': moderation_records['item_id']},
+        headers={'X-Request-ID': 'moderation-trace-test'},
+    )
+    assert response.status_code == 202
+    assert response.headers['X-Request-ID'] == 'moderation-trace-test'
+    task_id = response.json()['task_id']
 
     async def inspect():
         conn = await asyncpg.connect(DATABASE_URL)
@@ -88,6 +94,7 @@ def test_async_predict_creates_task_and_event(moderation_records):
     assert event['key'] == str(moderation_records['item_id'])
     assert json.loads(event['payload'])['task_id'] == task_id
     assert event['published_at'] is None
+    assert event['trace_id'] == 'moderation-trace-test'
 
 
 @pytest.mark.parametrize('body', [None, {}, {'item_id': -1}, {'item_id': '12'},
@@ -161,11 +168,20 @@ def test_unknown_task_id():
 
 @pytest.mark.integration
 def test_relay_publishes_once_and_marks(moderation_records):
-    create_task(moderation_records['item_id'])
+    response = client.post('/async_predict', json={'item_id': moderation_records['item_id']})
+    assert response.status_code == 202
+    trace_id = response.headers['X-Request-ID']
+    assert UUID(trace_id).version == 4
+    task_id = response.json()['task_id']
     producer = SimpleNamespace(send_and_wait=AsyncMock())
     first = asyncio.run(outbox_relay.publish_batch(producer))
     assert first >= 1
     assert producer.send_and_wait.await_count >= 1
+    sent = next(
+        call.kwargs for call in producer.send_and_wait.await_args_list
+        if call.kwargs['value']['task_id'] == task_id
+    )
+    assert sent['headers'] == [('trace_id', trace_id.encode('ascii'))]
     count = producer.send_and_wait.await_count
     second = asyncio.run(outbox_relay.publish_batch(producer))
     assert second == 0
@@ -270,6 +286,7 @@ def test_audit_for_simple_predict(moderation_records, tmp_path, monkeypatch):
     record = json.loads(target.read_text().splitlines()[0])
     assert record['item_id'] == moderation_records['item_id']
     assert record['endpoint'] == '/simple_predict'
+    assert record['trace_id'] == response.headers['X-Request-ID']
     assert record['result'] is True
 
 @pytest.mark.integration

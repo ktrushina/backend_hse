@@ -24,3 +24,8 @@ MODEL_FAILURE_RATE = float(
 MODEL_TIMEOUT_S = float(
     os.getenv("MODEL_TIMEOUT_S", "3.0")
 )
+
+# Set to zero for the unbounded benchmark baseline.
+MODEL_MAX_CONCURRENCY = int(os.getenv("MODEL_MAX_CONCURRENCY", "32"))
+MODEL_QUEUE_TIMEOUT_S = float(os.getenv("MODEL_QUEUE_TIMEOUT_S", "0.05"))
+MODEL_CACHE_ENABLED = os.getenv("MODEL_CACHE_ENABLED", "1") != "0"
