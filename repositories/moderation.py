@@ -16,15 +16,19 @@ class ModerationRepository:
             item_id,
         )
 
-    async def create_event(self, event_id: UUID, task_id: int, item_id: int, created_at: str):
+    async def create_event(
+        self, event_id: UUID, task_id: int, item_id: int, created_at: str, *,
+        trace_id: str | None = None,
+    ):
         await self.conn.execute(
-            """INSERT INTO outbox(event_id, topic, key, payload)
-               VALUES ($1, $2, $3, $4::jsonb)""",
+            """INSERT INTO outbox(event_id, topic, key, payload, trace_id)
+               VALUES ($1, $2, $3, $4::jsonb, $5)""",
             event_id, TOPIC, str(item_id),
             json.dumps({
                 'event_id': str(event_id), 'task_id': task_id,
                 'item_id': item_id, 'created_at': created_at,
             }),
+            trace_id,
         )
 
     async def get_task(self, task_id: int):

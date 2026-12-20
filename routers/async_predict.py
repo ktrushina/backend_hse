@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Path, Request
 
+from observability.tracing import TRACE_ID
 from repositories.database import db_connection
 from repositories.moderation import ModerationRepository
 from schemas.moderation import AsyncPredictionRequest, TaskCreated, ModerationResult
@@ -56,6 +57,7 @@ async def async_predict(
                 task_id,
                 data.item_id,
                 datetime.now(timezone.utc).isoformat(),
+                trace_id=TRACE_ID.get(),
             )
 
     except HTTPException:
@@ -70,6 +72,7 @@ async def async_predict(
             detail='Could not create moderation task',
         ) from exc
 
+    logger.info("Enqueued moderation task %s for item %s", task_id, data.item_id)
     return TaskCreated(task_id=task_id)
 
 

@@ -14,6 +14,7 @@ from observability.metrics import (
     MODERATION_TASK_E2E,
 )
 from services.model_runner import ModelError
+from observability.tracing import configure_logging, kafka_headers, kafka_trace_id, trace_context
 
 import asyncpg
 from aiokafka import AIOKafkaProducer
@@ -28,7 +29,7 @@ import os
 
 from repositories.redis_storage import RedisStorage, redis_client
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("moderation.worker")
 MAX_ATTEMPTS = 3
 BASE_DELAY = 0.5
 MAX_DELAY = 10.0
@@ -240,6 +241,7 @@ async def send_to_dlq(producer: AIOKafkaProducer, msg, error: Exception, attempt
             'failed_at': datetime.now(timezone.utc).isoformat(),
             'source': {'topic': msg.topic, 'partition': msg.partition, 'offset': msg.offset},
         },
+        headers=kafka_headers(),
     )
     MODERATION_DLQ_TOTAL.inc()
 
@@ -253,7 +255,9 @@ async def process_message(producer: AIOKafkaProducer, msg,
         event = parse_event(msg.value)
         task_id = event['task_id']
         result, attempts = await handle_with_retry(event, service)
-        MODERATION_MESSAGES_TOTAL.labels(status="completed" if result else "duplicate").inc()
+        status = "completed" if result else "duplicate"
+        MODERATION_MESSAGES_TOTAL.labels(status=status).inc()
+        logger.info("Moderation task %s: %s", task_id, status)
         return result
     except PermanentModerationError as exc:
         logger.warning('Permanent moderation error: %s', exc)
@@ -282,7 +286,6 @@ async def main() -> int:
     We do not cancel process_message on a shutdown request. Polling with a timeout
     allows an idle worker to notice a signal without needing a new Kafka message.
     """
-    logging.basicConfig(level=logging.INFO)
     stop_requested = asyncio.Event()
     loop = asyncio.get_running_loop()
     installed_signals = []
@@ -309,10 +312,15 @@ async def main() -> int:
                         msg = await asyncio.wait_for(consumer.getone(), timeout=1.0)
                     except asyncio.TimeoutError:
                         continue
-                    await process_message(producer, msg)
-                    await consumer.commit()
-                    logger.info('Committed %s[%s] offset %s',
-                                msg.topic, msg.partition, msg.offset)
+                    with trace_context(kafka_trace_id(getattr(msg, "headers", ()))):
+                        try:
+                            await process_message(producer, msg)
+                            await consumer.commit()
+                        except Exception:
+                            logger.exception("Could not process or commit Kafka message")
+                            raise
+                        logger.info('Committed %s[%s] offset %s',
+                                    msg.topic, msg.partition, msg.offset)
                 logger.info('Shutdown requested; current message finished')
             except asyncio.CancelledError:
                 raise
@@ -338,5 +346,6 @@ async def main() -> int:
 
 
 if __name__ == '__main__':
+    configure_logging()
     start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
     raise SystemExit(asyncio.run(main()))

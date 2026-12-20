@@ -1,13 +1,17 @@
+import asyncio
+from threading import Event
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from prometheus_client import REGISTRY
 from redis.exceptions import ConnectionError
 
 import config
 from main import app
 from repositories.items import ItemRepository
+from routers.predict import get_prediction_service
 
 
 client = TestClient(app)
@@ -99,3 +103,84 @@ def test_health_checks(monkeypatch, db_error, redis_error, code, body):
     assert ready.status_code == code
     assert ready.json() == body
     assert counter("http_requests_total", labels) == before
+
+
+def test_model_capacity_is_shared_by_both_endpoints(monkeypatch):
+    monkeypatch.setattr(config, "MODEL_QUEUE_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(config, "MODEL_TIMEOUT_S", 1)
+    monkeypatch.setattr(config, "MODEL_CACHE_ENABLED", False)
+    monkeypatch.setattr(ItemRepository, "get_prediction_data", AsyncMock(return_value=ITEM))
+    mock_pool(monkeypatch)
+    started = Event()
+    finish = Event()
+
+    class BlockingService:
+        def predict(self, request):
+            started.set()
+            assert finish.wait(2)
+            return False
+
+    monkeypatch.setitem(app.dependency_overrides, get_prediction_service, BlockingService)
+
+    async def check():
+        monkeypatch.setattr(app.state, "model_limiter", asyncio.Semaphore(1), raising=False)
+        rejected = REGISTRY.get_sample_value("model_rejected_total")
+        active = REGISTRY.get_sample_value("model_in_flight")
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            first = asyncio.create_task(client.post("/predict", json=ITEM))
+            try:
+                assert await asyncio.to_thread(started.wait, 1)
+                assert REGISTRY.get_sample_value("model_in_flight") == active + 1
+                response = await client.post(
+                    "/simple_predict?item_id=1", headers={"X-Request-ID": "busy-request"},
+                )
+                assert response.status_code == 503
+                assert response.headers["Retry-After"] == "1"
+                assert response.headers["X-Request-ID"] == "busy-request"
+                assert REGISTRY.get_sample_value("model_rejected_total") == rejected + 1
+            finally:
+                finish.set()
+                assert (await first).status_code == 200
+
+            assert REGISTRY.get_sample_value("model_in_flight") == active
+            assert (await client.post("/simple_predict?item_id=1")).status_code == 200
+
+    asyncio.run(check())
+
+
+def test_model_timeout_keeps_slot_until_thread_finishes(monkeypatch):
+    monkeypatch.setattr(config, "MODEL_QUEUE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(config, "MODEL_TIMEOUT_S", 0.1)
+    started = Event()
+    finish = Event()
+
+    class SlowService:
+        def predict(self, request):
+            started.set()
+            assert finish.wait(2)
+            return False
+
+    monkeypatch.setitem(app.dependency_overrides, get_prediction_service, SlowService)
+
+    async def check():
+        limiter = asyncio.Semaphore(1)
+        monkeypatch.setattr(app.state, "model_limiter", limiter, raising=False)
+        active = REGISTRY.get_sample_value("model_in_flight")
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            try:
+                response = await client.post("/predict", json=ITEM)
+                assert started.is_set()
+                assert response.status_code == 503
+                assert "Retry-After" not in response.headers
+                assert limiter.locked()
+                assert REGISTRY.get_sample_value("model_in_flight") == active + 1
+                rejected = await client.post("/predict", json=ITEM)
+                assert rejected.headers["Retry-After"] == "1"
+            finally:
+                finish.set()
+                async with asyncio.timeout(1):
+                    await limiter.acquire()
+                limiter.release()
+            assert REGISTRY.get_sample_value("model_in_flight") == active
+
+    asyncio.run(check())

@@ -19,7 +19,7 @@ from repositories.items import ItemRepository
 from routers.predict import get_prediction_service
 from schemas.predict import PredictionRequest
 from services.predict import PredictionService
-from services.model_runner import run_model_prediction
+from services.model_runner import ModelOverloaded, run_model_prediction
 
 
 router = APIRouter()
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
             "description": "Внутренняя ошибка сервиса",
         },
         503: {
-            "description": "Модель не успела выполнить предсказание",
+            "description": "Модель перегружена или не успела выполнить предсказание",
         },
     },
 )
@@ -92,7 +92,7 @@ async def simple_predict(
     )
     cache = getattr(http_request.app.state, "redis", None)
     # Fault injection must exercise inference even when the cache is warm.
-    use_cache = cache is not None and config.MODEL_FAILURE_RATE == 0
+    use_cache = config.MODEL_CACHE_ENABLED and cache is not None and config.MODEL_FAILURE_RATE == 0
     result = None
     if use_cache:
         try:
@@ -109,13 +109,18 @@ async def simple_predict(
     # Run inference after returning the connection to the pool.
     try:
         if result is None:
-            result = await run_model_prediction(service, request)
+            result = await run_model_prediction(
+                service, request, limiter=getattr(http_request.app.state, "model_limiter", None),
+            )
             if use_cache:
                 try:
                     await cache.set(key, int(result), ex=RedisStorage.DEFAULT_TTL)
                 except Exception:
                     CACHE_REQUESTS_TOTAL.labels(result="error").inc()
                     logger.warning("Prediction cache write failed", exc_info=True)
+
+    except ModelOverloaded:
+        raise
 
     except TimeoutError as exc:
         raise HTTPException(

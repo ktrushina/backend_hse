@@ -1,9 +1,9 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 
 from jobs.audit import write_prediction
 from schemas.predict import PredictionRequest
 from services.predict import PredictionService
-from services.model_runner import run_model_prediction
+from services.model_runner import ModelOverloaded, run_model_prediction
 
 
 router = APIRouter()
@@ -24,13 +24,14 @@ def get_prediction_service() -> PredictionService:
             "description": "Внутренняя ошибка предсказания",
         },
         503: {
-            "description": "Модель не успела выполнить предсказание",
+            "description": "Модель перегружена или не успела выполнить предсказание",
         },
     },
 )
 async def predict(
     request: PredictionRequest,
     background_tasks: BackgroundTasks,
+    http_request: Request,
     service: PredictionService = Depends(get_prediction_service),
 ) -> bool:
     """Return true when the ad is predicted to contain a violation."""
@@ -39,6 +40,7 @@ async def predict(
         result = await run_model_prediction(
             service,
             request,
+            limiter=getattr(http_request.app.state, "model_limiter", None),
         )
 
         background_tasks.add_task(
@@ -49,6 +51,9 @@ async def predict(
         )
 
         return result
+
+    except ModelOverloaded:
+        raise
 
     except TimeoutError as exc:
         raise HTTPException(

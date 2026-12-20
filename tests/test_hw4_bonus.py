@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from jobs import moderation_worker, outbox_cleanup
+from observability.tracing import TRACE_ID
 
 
 @asynccontextmanager
@@ -56,7 +57,10 @@ def test_outbox_cleanup_skips_locked_run():
 def test_shutdown_finishes_message_then_commits_before_closing(shutdown_signal):
     order = []
     callbacks = {}
-    message = SimpleNamespace(topic='moderation.requests', partition=0, offset=4)
+    message = SimpleNamespace(
+        topic='moderation.requests', partition=0, offset=4,
+        headers=[('trace_id', b'worker-trace-test')],
+    )
     consumer = SimpleNamespace(
         start=AsyncMock(), stop=AsyncMock(),
         getone=AsyncMock(return_value=message),
@@ -65,10 +69,12 @@ def test_shutdown_finishes_message_then_commits_before_closing(shutdown_signal):
     producer = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
 
     async def fake_process(*args):
+        assert TRACE_ID.get() == 'worker-trace-test'
         order.append('process')
         callbacks[shutdown_signal]()
 
     async def fake_commit():
+        assert TRACE_ID.get() == 'worker-trace-test'
         order.append('commit')
 
     async def fake_consumer_stop():
@@ -90,7 +96,9 @@ def test_shutdown_finishes_message_then_commits_before_closing(shutdown_signal):
              patch.object(moderation_worker, 'new_consumer', return_value=consumer), \
              patch.object(moderation_worker, 'new_producer', return_value=producer), \
              patch.object(moderation_worker, 'process_message', side_effect=fake_process):
-            return await moderation_worker.main()
+            status = await moderation_worker.main()
+            assert TRACE_ID.get() is None
+            return status
 
     assert asyncio.run(run()) == 0
     assert order == ['process', 'commit', 'consumer.stop', 'producer.stop']

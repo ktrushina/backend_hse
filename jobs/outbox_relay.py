@@ -2,17 +2,19 @@
 import asyncio
 import json
 import logging
+import os
 from aiokafka import AIOKafkaProducer
 import asyncpg
 from prometheus_client import start_http_server
 
 from observability.metrics import OUTBOX_OLDEST, OUTBOX_UNPUBLISHED
+from observability.tracing import configure_logging, kafka_headers, trace_context
 
 from jobs.kafka import new_producer
 from repositories.database import DATABASE_URL
 from repositories.outbox import OutboxRepository
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("moderation.relay")
 BATCH_SIZE = 100
 POLL_INTERVAL = 1.0
 RETRY_INTERVAL = 5.0
@@ -30,7 +32,15 @@ async def publish_batch(producer: AIOKafkaProducer, limit: int = BATCH_SIZE) -> 
                 payload = row['payload']
                 if isinstance(payload, str):
                     payload = json.loads(payload)
-                await producer.send_and_wait(row['topic'], key=row['key'], value=payload)
+                with trace_context(row["trace_id"]):
+                    try:
+                        await producer.send_and_wait(
+                            row["topic"], key=row["key"], value=payload, headers=kafka_headers(),
+                        )
+                    except Exception:
+                        logger.exception("Could not publish outbox event %s", row["event_id"])
+                        raise
+                    logger.info("Published moderation task %s to Kafka", payload["task_id"])
                 published_ids.append(row['id'])
             await outbox.mark_published(conn, published_ids)
             return len(published_ids)
@@ -66,7 +76,6 @@ async def main():
 
 
 async def run_relay():
-    logging.basicConfig(level=logging.INFO)
     while True:
         producer = None
         try:
@@ -92,5 +101,6 @@ async def run_relay():
 
 
 if __name__ == '__main__':
-    start_http_server(8002)
+    configure_logging()
+    start_http_server(int(os.getenv("RELAY_METRICS_PORT", "8002")))
     asyncio.run(main())
