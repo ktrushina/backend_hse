@@ -3,19 +3,14 @@ import logging
 from datetime import datetime, timezone
 from uuid import uuid4
 
-import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Path
+from fastapi import APIRouter, HTTPException, Path, Request
 
-from repositories.database import get_db_connection
+from repositories.database import db_connection
 from repositories.moderation import ModerationRepository
 from schemas.moderation import AsyncPredictionRequest, TaskCreated, ModerationResult
 
-import os
-
-from redis.asyncio import Redis
-
 from repositories.cached_moderation import CachedModerationRepository
-from repositories.redis_storage import RedisStorage
+from repositories.redis_storage import RedisStorage, redis_client
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -33,11 +28,11 @@ ERRORS = {400: {'description': 'Некорректный идентификат�
 )
 async def async_predict(
     data: AsyncPredictionRequest,
-    conn: asyncpg.Connection = Depends(get_db_connection),
+    request: Request,
 ) -> TaskCreated:
     """Do not run inference or talk to Kafka inside this HTTP handler."""
     try:
-        async with conn.transaction():
+        async with db_connection(request) as conn, conn.transaction():
             item = await conn.fetchrow(
                 """
                 SELECT id, is_closed
@@ -85,18 +80,17 @@ async def async_predict(
     responses=ERRORS,
 )
 async def moderation_result(
+    request: Request,
     task_id: int = Path(ge=0, le=2_147_483_647),
 ) -> ModerationResult:
 
-    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-    client = Redis.from_url(redis_url)
-
+    shared_cache = getattr(request.app.state, "redis", None)
+    client = shared_cache if shared_cache is not None else redis_client()
     try:
-        cache = RedisStorage(client)
-        repository = CachedModerationRepository(cache)
-
-        row = await repository.get_task(task_id)
-
+        repository = CachedModerationRepository(RedisStorage(client))
+        row = await repository.get_task(task_id, connection=db_connection(request))
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("Could not fetch moderation task %s", task_id)
         raise HTTPException(
@@ -105,7 +99,8 @@ async def moderation_result(
         ) from exc
 
     finally:
-        await client.aclose()
+        if shared_cache is None:
+            await client.aclose()
 
     if row is None:
         raise HTTPException(status_code=404, detail="Task not found")

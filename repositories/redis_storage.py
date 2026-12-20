@@ -1,7 +1,19 @@
 
 import json
+import os
 
 from redis.asyncio import Redis
+from redis.backoff import NoBackoff
+from redis.asyncio.retry import Retry
+
+
+def redis_client() -> Redis:
+    return Redis.from_url(
+        os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+        socket_connect_timeout=0.15,
+        socket_timeout=0.15,
+        retry=Retry(NoBackoff(), 0),
+    )
 
 
 class RedisStorage:

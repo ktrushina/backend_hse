@@ -123,7 +123,7 @@ def test_prediction_error_returns_500(db_records):
 
 
 def test_database_connection_error():
-    """Если PostgreSQL недоступен, возвращаем HTTP 500"""
+    """Если PostgreSQL недоступен, возвращаем HTTP 503"""
 
     with patch(
         "repositories.database.asyncpg.connect",
@@ -138,9 +138,9 @@ def test_database_connection_error():
             params={"item_id": 1},
         )
 
-    assert response.status_code == 500
+    assert response.status_code == 503
     assert response.json() == {
-        "detail": "Prediction failed"
+        "detail": "Database temporarily unavailable"
     }
 
 

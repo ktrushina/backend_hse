@@ -1,3 +1,4 @@
+import os
 
 import asyncio
 from uuid import uuid4
@@ -11,7 +12,7 @@ from repositories.redis_storage import RedisStorage
 @pytest.mark.integration
 def test_redis_set_get_delete():
     async def check():
-        client = Redis.from_url("redis://localhost:6379/0")
+        client = Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
         storage = RedisStorage(client)
         task_id = uuid4().int
 
@@ -37,7 +38,7 @@ def test_redis_set_get_delete():
 @pytest.mark.integration
 def test_redis_ttl():
     async def check():
-        client = Redis.from_url("redis://localhost:6379/0")
+        client = Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
         storage = RedisStorage(client)
         task_id = uuid4().int
 

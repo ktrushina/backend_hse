@@ -1,16 +1,152 @@
-from fastapi.openapi.utils import get_openapi
+import asyncio
+import time
+
+from contextlib import asynccontextmanager
+
+import asyncpg
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.openapi.utils import get_openapi
+from fastapi.responses import JSONResponse, Response
+
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+from repositories.database import (
+    DATABASE_URL,
+    DB_POOL_MIN_SIZE,
+    DB_POOL_MAX_SIZE,
+    db_connection,
+)
+from repositories.redis_storage import redis_client
 
 from routers.predict import router as predict_router
 from routers.simple_predict import router as simple_predict_router
 from routers.async_predict import router as async_predict_router
 
-app = FastAPI(title="Ad Moderation API")
+from observability.metrics import (
+    HTTP_REQUESTS_TOTAL,
+    HTTP_REQUEST_DURATION,
+    HTTP_IN_FLIGHT_REQUESTS,
+    register_api_cpu_metric,
+)
+
+register_api_cpu_metric()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Create the PostgreSQL connection pool on startup
+    and close it on shutdown.
+    """
+
+    app.state.db_pool = await asyncpg.create_pool(
+        dsn=DATABASE_URL,
+        min_size=DB_POOL_MIN_SIZE,
+        max_size=DB_POOL_MAX_SIZE,
+    )
+
+    try:
+        async with redis_client() as cache:
+            app.state.redis = cache
+            yield
+    finally:
+        if hasattr(app.state, "redis"):
+            del app.state.redis
+        pool = app.state.db_pool
+        del app.state.db_pool
+        await pool.close()
+
+
+app = FastAPI(
+    title="Ad Moderation API",
+    lifespan=lifespan,
+)
+
 app.include_router(predict_router)
 app.include_router(simple_predict_router)
 app.include_router(async_predict_router)
+
+
+@app.middleware("http")
+async def prometheus_middleware(request: Request, call_next):
+    """
+    Collect HTTP request count, duration, and in-flight metrics.
+    """
+
+    # Do not track Prometheus scrapes or health checks.
+    if request.url.path == "/metrics" or request.url.path in {"/health/live", "/health/ready"}:
+        return await call_next(request)
+
+    method = request.method
+    start_time = time.perf_counter()
+
+    HTTP_IN_FLIGHT_REQUESTS.inc()
+
+    status_code = 500
+
+    try:
+        response = await call_next(request)
+
+        status_code = response.status_code
+
+        return response
+
+    finally:
+        duration = time.perf_counter() - start_time
+
+        route = request.scope.get("route")
+
+        if route is not None:
+            path = route.path
+        else:
+            path = "unmatched"
+
+        HTTP_REQUESTS_TOTAL.labels(
+            method=method,
+            path=path,
+            status=str(status_code),
+        ).inc()
+
+        HTTP_REQUEST_DURATION.labels(
+            method=method,
+            path=path,
+        ).observe(duration)
+
+        HTTP_IN_FLIGHT_REQUESTS.dec()
+
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics():
+    return Response(
+        content=generate_latest(),
+        media_type=CONTENT_TYPE_LATEST,
+    )
+
+
+@app.get("/health/live")
+async def live():
+    return {"status": "ok"}
+
+
+@app.get("/health/ready")
+async def ready(request: Request):
+    try:
+        async with asyncio.timeout(0.5):
+            async with db_connection(request) as conn:
+                await conn.fetchval("SELECT 1")
+    except Exception:
+        return JSONResponse(
+            status_code=503, content={"status": "unavailable", "dependency": "postgresql"},
+        )
+
+    try:
+        async with asyncio.timeout(0.5):
+            await request.app.state.redis.ping()
+    except Exception:
+        return {"status": "degraded", "dependency": "redis"}
+    return {"status": "ok"}
 
 
 @app.get("/")
@@ -22,6 +158,7 @@ async def root() -> dict[str, str]:
 async def validation_exception_handler(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
+
     errors = [
         {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
         for error in exc.errors()
@@ -31,6 +168,7 @@ async def validation_exception_handler(
         status_code=400,
         content={"detail": "Invalid request data", "errors": errors},
     )
+
 
 def custom_openapi():
     if app.openapi_schema:
@@ -50,6 +188,7 @@ def custom_openapi():
                 responses.pop("422", None)
 
     app.openapi_schema = schema
+
     return schema
 
 
