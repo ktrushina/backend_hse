@@ -6,6 +6,14 @@ import random
 import signal
 from datetime import datetime, timezone
 from uuid import UUID
+import config
+from prometheus_client import start_http_server
+
+from observability.metrics import (
+    MODERATION_DLQ_TOTAL, MODERATION_MESSAGES_TOTAL, MODERATION_RETRIES_TOTAL,
+    MODERATION_TASK_E2E,
+)
+from services.model_runner import ModelError
 
 import asyncpg
 from aiokafka import AIOKafkaProducer
@@ -18,9 +26,7 @@ from services.predict import PredictionService
 
 import os
 
-from redis.asyncio import Redis
-
-from repositories.redis_storage import RedisStorage
+from repositories.redis_storage import RedisStorage, redis_client
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
@@ -29,18 +35,19 @@ MAX_DELAY = 10.0
 JITTER = 0.25
 
 async def inference_delay() -> None:
-    """Simulate inference latency from 0.1 to 6 seconds."""
-    await asyncio.sleep(random.uniform(0.1, 6.0))
+    """Simulate configurable inference latency"""
+
+    delay = random.uniform(
+        config.MODEL_DELAY_MIN_S,
+        config.MODEL_DELAY_MAX_S,
+    )
+
+    await asyncio.sleep(delay)
 
 
 async def invalidate_result_cache(task_id: int) -> None:
     """Remove a cached result after PostgreSQL data changes."""
-    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-    client = Redis.from_url(
-        redis_url,
-        socket_connect_timeout=1,
-        socket_timeout=1,
-    )
+    client = redis_client()
 
     try:
         await RedisStorage(client).delete(task_id)
@@ -95,7 +102,7 @@ async def handle_event(event: dict, service: PredictionService | None = None) ->
     try:
         try:
             async with conn.transaction():
-		                # Lock the item first, using the same lock order as /close.
+                # Lock the item first, using the same lock order as /close.
                 item = await conn.fetchrow(
                     """
                     SELECT id, is_closed
@@ -116,7 +123,7 @@ async def handle_event(event: dict, service: PredictionService | None = None) ->
                         'Item is closed'
                     )
                 task = await conn.fetchrow(
-                    'SELECT id, item_id, status FROM moderation_results WHERE id = $1 FOR UPDATE',
+                    'SELECT id, item_id, status, created_at FROM moderation_results WHERE id = $1 FOR UPDATE',
                     event['task_id'],
                 )
                 if task is None or task['item_id'] != event['item_id']:
@@ -141,8 +148,11 @@ async def handle_event(event: dict, service: PredictionService | None = None) ->
 
 
                 try:
-                    await inference_delay()
-                    violation = service.predict(request)
+                    async with asyncio.timeout(config.MODEL_TIMEOUT_S):
+                        await inference_delay()
+                        if random.random() < config.MODEL_FAILURE_RATE:
+                            raise ModelError("Simulated model failure")
+                        violation = await asyncio.to_thread(service.predict, request)
                 except PermanentModerationError:
                     raise
                 except Exception as exc:
@@ -158,6 +168,9 @@ async def handle_event(event: dict, service: PredictionService | None = None) ->
                        WHERE id = $1''',
                     event['task_id'], violation,
                 )
+            MODERATION_TASK_E2E.observe(
+                max(0, (datetime.now(timezone.utc) - task["created_at"]).total_seconds())
+            )
             await invalidate_result_cache(event['task_id'])
             return True
         except asyncpg.PostgresError as exc:
@@ -177,6 +190,7 @@ async def handle_with_retry(event: dict, service: PredictionService | None = Non
                 raise
             logger.warning('Temporary error on attempt %s/%s', attempt, MAX_ATTEMPTS)
             await asyncio.sleep(backoff_delay(attempt - 1))
+            MODERATION_RETRIES_TOTAL.inc()
     raise AssertionError('unreachable')
 
 
@@ -195,15 +209,17 @@ async def mark_failed(task_id: int | None, error: Exception) -> None:
                    error_message = $2,
                    processed_at = now()
                WHERE id = $1 AND status = 'pending'
-               RETURNING id""",
+               RETURNING created_at""",
             task_id,
             str(error)[:2000],
         )
     finally:
         await conn.close()
 
-    # Очищаем кэш, только если результат действительно изменился
     if updated is not None:
+        MODERATION_TASK_E2E.observe(
+            max(0, (datetime.now(timezone.utc) - updated).total_seconds())
+        )
         await invalidate_result_cache(task_id)
 
 
@@ -225,6 +241,7 @@ async def send_to_dlq(producer: AIOKafkaProducer, msg, error: Exception, attempt
             'source': {'topic': msg.topic, 'partition': msg.partition, 'offset': msg.offset},
         },
     )
+    MODERATION_DLQ_TOTAL.inc()
 
 
 async def process_message(producer: AIOKafkaProducer, msg,
@@ -236,6 +253,7 @@ async def process_message(producer: AIOKafkaProducer, msg,
         event = parse_event(msg.value)
         task_id = event['task_id']
         result, attempts = await handle_with_retry(event, service)
+        MODERATION_MESSAGES_TOTAL.labels(status="completed" if result else "duplicate").inc()
         return result
     except PermanentModerationError as exc:
         logger.warning('Permanent moderation error: %s', exc)
@@ -249,10 +267,12 @@ async def process_message(producer: AIOKafkaProducer, msg,
                 pass
         await mark_failed(task_id, exc)
         await send_to_dlq(producer, msg, exc, attempts)
+        MODERATION_MESSAGES_TOTAL.labels(status="failed").inc()
         return False
     except TemporaryModerationError as exc:
         await mark_failed(task_id, exc)
         await send_to_dlq(producer, msg, exc, MAX_ATTEMPTS)
+        MODERATION_MESSAGES_TOTAL.labels(status="failed").inc()
         return False
 
 
@@ -318,4 +338,5 @@ async def main() -> int:
 
 
 if __name__ == '__main__':
+    start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
     raise SystemExit(asyncio.run(main()))

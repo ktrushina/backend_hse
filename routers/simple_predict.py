@@ -1,23 +1,29 @@
-import asyncpg
 import logging
-import os
 
-from redis.asyncio import Redis
-from repositories.redis_storage import RedisStorage
+import config
+from observability.metrics import CACHE_REQUESTS_TOTAL
+from repositories.redis_storage import RedisStorage, redis_client
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+)
 from jobs.audit import write_prediction
 
-from repositories.database import get_db_connection
+from repositories.database import db_connection
 from repositories.items import ItemRepository
 from routers.predict import get_prediction_service
 from schemas.predict import PredictionRequest
 from services.predict import PredictionService
+from services.model_runner import run_model_prediction
 
 
 router = APIRouter()
-
-
+logger = logging.getLogger(__name__)
 
 @router.post(
     "/simple_predict",
@@ -32,44 +38,24 @@ router = APIRouter()
         500: {
             "description": "Внутренняя ошибка сервиса",
         },
+        503: {
+            "description": "Модель не успела выполнить предсказание",
+        },
     },
 )
-
 async def simple_predict(
     background_tasks: BackgroundTasks,
+    http_request: Request,
     item_id: int = Query(ge=0, le=2_147_483_647),
     service: PredictionService = Depends(get_prediction_service),
-    conn: asyncpg.Connection = Depends(get_db_connection),
 ) -> bool:
-    """Проверить объявление по его идентификатору."""
+    """Predict an item's moderation result using PostgreSQL data."""
 
+    # Check that the item still exists and is open before considering the cache.
     try:
-        repository = ItemRepository(conn)
-
-        # Получаем данные объявления и продавца одним запросом
-        row = await repository.get_prediction_data(item_id)
-
-        if row is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Item not found",
-            )
-
-        # Формируем запрос для существующей модели
-        request = PredictionRequest(
-            seller_id=row["seller_id"],
-            is_verified_seller=row["is_verified_seller"],
-            item_id=row["item_id"],
-            name=row["name"],
-            description=row["description"],
-            category=row["category"],
-            images_qty=row["images_qty"],
-        )
-
-        # Используем бизнес-логику первого ДЗ
-        result = service.predict(request)
-        background_tasks.add_task(write_prediction, item_id, result, "/simple_predict")
-        return result
+        async with db_connection(http_request) as conn:
+            repository = ItemRepository(conn)
+            row = await repository.get_prediction_data(item_id)
 
     except HTTPException:
         raise
@@ -80,23 +66,97 @@ async def simple_predict(
             detail="Prediction failed",
         ) from exc
 
+    # 2. Check whether the item exists and is open.
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Item not found",
+        )
+
+    # 3. Build the model request.
+    request = PredictionRequest(
+        seller_id=row["seller_id"],
+        is_verified_seller=row["is_verified_seller"],
+        item_id=row["item_id"],
+        name=row["name"],
+        description=row["description"],
+        category=row["category"],
+        images_qty=row["images_qty"],
+    )
+
+    # The current rule uses verification status and image count. Include those
+    # inputs and a rule version so DB updates cannot return an obsolete result.
+    key = (
+        f"moderation:prediction:v1:{item_id}:"
+        f"{int(request.is_verified_seller)}:{request.images_qty}"
+    )
+    cache = getattr(http_request.app.state, "redis", None)
+    # Fault injection must exercise inference even when the cache is warm.
+    use_cache = cache is not None and config.MODEL_FAILURE_RATE == 0
+    result = None
+    if use_cache:
+        try:
+            cached = await cache.get(key)
+            if cached in (b"0", b"1"):
+                result = cached == b"1"
+                CACHE_REQUESTS_TOTAL.labels(result="hit").inc()
+            else:
+                CACHE_REQUESTS_TOTAL.labels(result="miss").inc()
+        except Exception:
+            CACHE_REQUESTS_TOTAL.labels(result="error").inc()
+            logger.warning("Prediction cache read failed", exc_info=True)
+
+    # Run inference after returning the connection to the pool.
+    try:
+        if result is None:
+            result = await run_model_prediction(service, request)
+            if use_cache:
+                try:
+                    await cache.set(key, int(result), ex=RedisStorage.DEFAULT_TTL)
+                except Exception:
+                    CACHE_REQUESTS_TOTAL.labels(result="error").inc()
+                    logger.warning("Prediction cache write failed", exc_info=True)
+
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Model prediction timed out. "
+                "Try asynchronous moderation via /async_predict."
+            ),
+        ) from exc
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Prediction failed",
+        ) from exc
+
+    # 5. Schedule audit logging only for successful predictions.
+    background_tasks.add_task(
+        write_prediction,
+        item_id,
+        result,
+        "/simple_predict",
+    )
+
+    return result
+
 
 @router.post(
     "/close",
     response_model=bool,
 )
 async def close_item(
+    request: Request,
     item_id: int = Query(ge=0, le=2_147_483_647),
-    conn: asyncpg.Connection = Depends(get_db_connection),
 ) -> bool:
     """Close an item and delete its saved moderation results."""
 
-    repository = ItemRepository(conn)
-
     try:
         # Update the item and delete its results atomically.
-        async with conn.transaction():
-            deleted_task_ids = await repository.close(item_id)
+        async with db_connection(request) as conn, conn.transaction():
+            deleted_task_ids = await ItemRepository(conn).close(item_id)
 
             if deleted_task_ids is None:
                 raise HTTPException(
@@ -113,14 +173,10 @@ async def close_item(
         ) from exc
 
     # Delete cached results only after the DB transaction commits.
-    redis_client = Redis.from_url(
-        os.getenv("REDIS_URL", "redis://localhost:6379/0"),
-        socket_connect_timeout=1,
-        socket_timeout=1,
-    )
+    client = redis_client()
 
     try:
-        storage = RedisStorage(redis_client)
+        storage = RedisStorage(client)
 
 
         for task_id in deleted_task_ids:
@@ -128,14 +184,12 @@ async def close_item(
             await storage.delete(task_id)
 
             # Remove the queue record only after successful deletion.
-            await conn.execute(
-                """
-                DELETE FROM redis_invalidation_queue
-                WHERE task_id = $1 AND item_id = $2
-                """,
-                task_id,
-                item_id,
-            )
+            async with db_connection(request) as conn:
+                await conn.execute(
+                    """DELETE FROM redis_invalidation_queue
+                       WHERE task_id = $1 AND item_id = $2""",
+                    task_id, item_id,
+                )
 
 
     except Exception as exc:
@@ -148,6 +202,6 @@ async def close_item(
             detail="Item closed, but cache invalidation failed",
         ) from exc
     finally:
-        await redis_client.aclose()
+        await client.aclose()
 
     return True

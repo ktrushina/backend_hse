@@ -4,6 +4,8 @@ import uuid
 import asyncpg
 import pytest
 
+import config
+
 from repositories.database import DATABASE_URL
 from repositories.items import ItemRepository
 from repositories.users import UserRepository
@@ -98,3 +100,11 @@ def missing_ids():
 
     return asyncio.run(find_missing_ids())
 
+
+
+@pytest.fixture(autouse=True)
+def fast_api_model(monkeypatch):
+    """Business logic tests exercise inference without simulated delay."""
+    monkeypatch.setattr(config, "MODEL_DELAY_MIN_S", 0)
+    monkeypatch.setattr(config, "MODEL_DELAY_MAX_S", 0)
+    monkeypatch.setattr(config, "MODEL_FAILURE_RATE", 0)

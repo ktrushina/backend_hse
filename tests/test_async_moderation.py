@@ -11,6 +11,8 @@ from uuid import uuid4
 import asyncpg
 import pytest
 from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
+import config
 
 from main import app
 from repositories.database import DATABASE_URL
@@ -193,6 +195,7 @@ def test_worker_same_event_only_predicts_once(moderation_records):
 
 
 def test_retry_twice_then_success():
+    before = REGISTRY.get_sample_value("moderation_retries_total")
     error = worker.TemporaryModerationError('temporary')
     with patch.object(worker, 'handle_event', new_callable=AsyncMock) as handle, \
          patch.object(worker.asyncio, 'sleep', new_callable=AsyncMock) as sleep:
@@ -200,6 +203,7 @@ def test_retry_twice_then_success():
         result, attempts = asyncio.run(worker.handle_with_retry({'task_id': 1}))
     assert (result, attempts) == (True, 3)
     assert sleep.await_count == 2
+    assert REGISTRY.get_sample_value("moderation_retries_total") - before == 2
 
 
 @pytest.mark.parametrize('attempt', [0, 1, 2, 3, 10, 30])
@@ -241,6 +245,8 @@ def test_permanent_failure_goes_to_dlq_without_retry(moderation_records):
 
 @pytest.mark.integration
 def test_exhausted_retries_go_to_dlq(moderation_records):
+    before_retries = REGISTRY.get_sample_value("moderation_retries_total")
+    before_dlq = REGISTRY.get_sample_value("moderation_dlq_total")
     task_id = create_task(moderation_records['item_id'])
     event = {'event_id': str(uuid4()), 'task_id': task_id,
              'item_id': moderation_records['item_id'], 'created_at': '2026-01-01T00:00:00Z'}
@@ -250,6 +256,8 @@ def test_exhausted_retries_go_to_dlq(moderation_records):
         handle.side_effect = worker.TemporaryModerationError('db down')
         asyncio.run(worker.process_message(producer, kafka_message(event)))
     assert handle.await_count == 3
+    assert REGISTRY.get_sample_value("moderation_retries_total") - before_retries == 2
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - before_dlq == 1
     assert producer.send_and_wait.await_args.kwargs['value']['attempts'] == 3
     assert client.get(f'/moderation_result/{task_id}').json()['status'] == 'failed'
 
@@ -310,8 +318,12 @@ def test_monitor_writes_db_error(tmp_path, monkeypatch):
 
 def test_openapi_documents_actual_response_codes():
     schema = app.openapi()['paths']
-    assert set(schema['/predict']['post']['responses']) == {'200', '400', '500'}
-    assert set(schema['/simple_predict']['post']['responses']) == {'200', '400', '404', '500'}
+    assert set(schema['/predict']['post']['responses']) == {
+    '200', '400', '500', '503'
+}
+    assert set(schema['/simple_predict']['post']['responses']) == {
+    '200', '400', '404', '500', '503'
+}
     assert set(schema['/async_predict']['post']['responses']) == {'202', '400', '404', '500'}
     assert set(schema['/moderation_result/{task_id}']['get']['responses']) == {'200', '400', '404', '500'}
 
@@ -517,7 +529,7 @@ def test_worker_does_not_predict_closed_item(moderation_records):
 
 
 def test_inference_delay_range():
-    """Inference delay must be between 0.1 and 6 seconds."""
+    """Inference samples within the configured delay bounds."""
 
     async def check():
         with patch.object(
@@ -532,7 +544,9 @@ def test_inference_delay_range():
             ) as sleep:
                 await real_inference_delay()
 
-        random_uniform.assert_called_once_with(0.1, 6.0)
+        random_uniform.assert_called_once_with(
+            config.MODEL_DELAY_MIN_S, config.MODEL_DELAY_MAX_S
+        )
         sleep.assert_awaited_once_with(2.5)
 
     asyncio.run(check())

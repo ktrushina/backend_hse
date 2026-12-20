@@ -4,6 +4,9 @@ import json
 import logging
 from aiokafka import AIOKafkaProducer
 import asyncpg
+from prometheus_client import start_http_server
+
+from observability.metrics import OUTBOX_OLDEST, OUTBOX_UNPUBLISHED
 
 from jobs.kafka import new_producer
 from repositories.database import DATABASE_URL
@@ -35,7 +38,34 @@ async def publish_batch(producer: AIOKafkaProducer, limit: int = BATCH_SIZE) -> 
         await conn.close()
 
 
+async def sample_outbox():
+    """Sample the backlog even while the Kafka producer is unavailable."""
+    while True:
+        try:
+            async with asyncio.timeout(3):
+                conn = await asyncpg.connect(DATABASE_URL)
+                try:
+                    row = await conn.fetchrow(
+                        """SELECT count(*) AS count,
+                                  COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0) AS age
+                           FROM outbox WHERE published_at IS NULL"""
+                    )
+                    OUTBOX_UNPUBLISHED.set(row["count"])
+                    OUTBOX_OLDEST.set(max(0, row["age"]))
+                finally:
+                    await conn.close()
+        except Exception:
+            logger.warning("Could not sample the outbox backlog", exc_info=True)
+        await asyncio.sleep(POLL_INTERVAL)
+
+
 async def main():
+    async with asyncio.TaskGroup() as group:
+        group.create_task(sample_outbox())
+        group.create_task(run_relay())
+
+
+async def run_relay():
     logging.basicConfig(level=logging.INFO)
     while True:
         producer = None
@@ -62,4 +92,5 @@ async def main():
 
 
 if __name__ == '__main__':
+    start_http_server(8002)
     asyncio.run(main())

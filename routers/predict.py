@@ -1,8 +1,10 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from jobs.audit import write_prediction
 
+from jobs.audit import write_prediction
 from schemas.predict import PredictionRequest
 from services.predict import PredictionService
+from services.model_runner import run_model_prediction
+
 
 router = APIRouter()
 
@@ -21,6 +23,9 @@ def get_prediction_service() -> PredictionService:
         500: {
             "description": "Внутренняя ошибка предсказания",
         },
+        503: {
+            "description": "Модель не успела выполнить предсказание",
+        },
     },
 )
 async def predict(
@@ -29,10 +34,33 @@ async def predict(
     service: PredictionService = Depends(get_prediction_service),
 ) -> bool:
     """Return true when the ad is predicted to contain a violation."""
+
     try:
-        result = service.predict(request)
-        background_tasks.add_task(write_prediction, request.item_id, result, "/predict")
+        result = await run_model_prediction(
+            service,
+            request,
+        )
+
+        background_tasks.add_task(
+            write_prediction,
+            request.item_id,
+            result,
+            "/predict",
+        )
+
         return result
+
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Model prediction timed out. "
+                "Try asynchronous moderation via /async_predict."
+            ),
+        ) from exc
+
     except Exception as exc:
-        # do not expose internal exception details to API clients
-        raise HTTPException(status_code=500, detail="Prediction failed") from exc
+        raise HTTPException(
+            status_code=500,
+            detail="Prediction failed",
+        ) from exc
