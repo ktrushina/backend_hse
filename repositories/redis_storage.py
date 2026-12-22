@@ -1,6 +1,12 @@
 import json
+from typing import NamedTuple
 
 from redis.asyncio import Redis
+
+
+class ModerationCacheLookup(NamedTuple):
+    result: dict | None
+    run_id: str | None
 
 
 class RedisStorage:
@@ -16,22 +22,39 @@ class RedisStorage:
         return f"moderation:result:{task_id}"
 
     async def get(self, task_id: int) -> dict | None:
-        value = await self.client.get(self._key(task_id))
-        if value is None:
-            return None
-        return json.loads(value)
+        return (await self.lookup(task_id)).result
+
+    async def lookup(self, task_id: int) -> ModerationCacheLookup:
+        # Read the process identity and value in one Redis transaction. AOF
+        # can restore values written before a failed /close invalidation.
+        async with self.client.pipeline(transaction=True) as pipeline:
+            pipeline.info("server")
+            pipeline.get(self._key(task_id))
+            info, value = await pipeline.execute()
+
+        run_id = info.get("run_id")
+        if not run_id or value is None:
+            return ModerationCacheLookup(None, run_id)
+
+        entry = json.loads(value)
+        if not isinstance(entry, dict) or entry.get("run_id") != run_id:
+            return ModerationCacheLookup(None, run_id)
+        return ModerationCacheLookup(entry.get("result"), run_id)
 
     async def set(
         self,
         task_id: int,
         result: dict,
         ttl: int = DEFAULT_TTL,
+        *,
+        run_id: str | None = None,
     ) -> None:
-        await self.client.set(
-            self._key(task_id),
-            json.dumps(result),
-            ex=ttl,
-        )
+        if run_id is None:
+            run_id = (await self.client.info("server")).get("run_id")
+        if run_id:
+            await self.client.set(
+                self._key(task_id), json.dumps({"run_id": run_id, "result": result}), ex=ttl,
+            )
 
     async def delete(self, task_id: int) -> None:
         await self.client.delete(self._key(task_id))

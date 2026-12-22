@@ -279,3 +279,53 @@ def test_close_redis_unavailable(db_records):
                 await conn.close()
 
         asyncio.run(cleanup())
+
+
+@pytest.mark.integration
+def test_closed_result_is_not_served_from_redis_snapshot(db_records):
+    """A restored Redis key from the old process must not revive a closed task."""
+    item_id = db_records["item_id"]
+
+    async def create_result():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            return await conn.fetchval(
+                """INSERT INTO moderation_results (item_id, status, is_violation, processed_at)
+                   VALUES ($1, 'completed', TRUE, now()) RETURNING id""",
+                item_id,
+            )
+        finally:
+            await conn.close()
+
+    task_id = asyncio.run(create_result())
+    path = f"/moderation_result/{task_id}"
+
+    async def restore_snapshot(result):
+        async with Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0")) as redis:
+            storage = RedisStorage(redis)
+            await storage.set(task_id, result, run_id="redis-before-restart")
+            assert await redis.exists(storage._key(task_id))
+
+    async def cleanup():
+        async with Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0")) as redis:
+            await RedisStorage(redis).delete(task_id)
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            await conn.execute("DELETE FROM redis_invalidation_queue WHERE task_id = $1", task_id)
+            await conn.execute("DELETE FROM moderation_results WHERE id = $1", task_id)
+        finally:
+            await conn.close()
+
+    try:
+        warm = client.get(path)
+        assert warm.status_code == 200
+
+        with patch.object(RedisStorage, "delete", new_callable=AsyncMock) as failed_delete:
+            failed_delete.side_effect = ConnectionError("Redis unavailable")
+            assert client.post(f"/close?item_id={item_id}").status_code == 503
+
+        asyncio.run(restore_snapshot(warm.json()))
+        assert client.get(path).status_code == 404
+        assert client.get(path).status_code == 404
+    finally:
+        asyncio.run(cleanup())

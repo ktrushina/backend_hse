@@ -34,9 +34,9 @@ class CachedModerationRepository:
     async def get_task(self, task_id: int, *, connection=None) -> dict | None:
         """Get moderation result from Redis or PostgreSQL."""
 
-        # 1. First, try to read the result from Redis.
+        run_id = None
         try:
-            cached = await self.cache.get(task_id)
+            cached, run_id = await self.cache.lookup(task_id)
 
             if cached is not None:
                 # Cache hit: return without querying PostgreSQL.
@@ -55,7 +55,6 @@ class CachedModerationRepository:
                 exc_info=True,
             )
 
-        # 2. Read the result from PostgreSQL.
         async with (connection if connection is not None else self.connection()) as conn:
             row = await ModerationRepository(conn).get_task(task_id)
 
@@ -64,11 +63,11 @@ class CachedModerationRepository:
 
         result = dict(row)
 
-        # 3. Cache only completed or failed tasks.
-        # Pending tasks are not cached to avoid stale statuses.
-        if result["status"] in ("completed", "failed"):
+        # Keep the identity from before the database read so an in-flight
+        # request cannot repopulate the cache for a restarted Redis process.
+        if run_id and result["status"] in ("completed", "failed"):
             try:
-                await self.cache.set(task_id, result)
+                await self.cache.set(task_id, result, run_id=run_id)
 
             except Exception:
                 CACHE_REQUESTS_TOTAL.labels(result="error").inc()
