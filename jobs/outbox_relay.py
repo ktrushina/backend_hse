@@ -4,14 +4,13 @@ import json
 import logging
 import os
 from aiokafka import AIOKafkaProducer
-import asyncpg
 from prometheus_client import start_http_server
 
 from observability.metrics import OUTBOX_OLDEST, OUTBOX_UNPUBLISHED
 from observability.tracing import configure_logging, kafka_headers, trace_context
 
-from jobs.kafka import new_producer
-from repositories.database import DATABASE_URL
+from clients.kafka import new_producer
+from clients.postgres import connect
 from repositories.outbox import OutboxRepository
 
 logger = logging.getLogger("moderation.relay")
@@ -21,7 +20,7 @@ RETRY_INTERVAL = 5.0
 
 
 async def publish_batch(producer: AIOKafkaProducer, limit: int = BATCH_SIZE) -> int:
-    conn = await asyncpg.connect(DATABASE_URL)
+    conn = await connect()
     try:
         async with conn.transaction():
             outbox = OutboxRepository()
@@ -53,7 +52,7 @@ async def sample_outbox():
     while True:
         try:
             async with asyncio.timeout(3):
-                conn = await asyncpg.connect(DATABASE_URL)
+                conn = await connect()
                 try:
                     row = await conn.fetchrow(
                         """SELECT count(*) AS count,

@@ -7,8 +7,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-import asyncpg
-from repositories.database import DATABASE_URL
+from clients.postgres import connect
 
 LOG_FILE = Path(os.getenv('MODERATION_MONITOR_FILE', 'logs/moderation_monitor.log'))
 LOCK_FILE = Path(os.getenv('MODERATION_MONITOR_LOCK', 'logs/moderation_monitor.lock'))
@@ -16,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 async def collect_metrics() -> dict:
-    conn = await asyncpg.connect(DATABASE_URL)
+    conn = await connect()
     try:
         row = await conn.fetchrow('''
             SELECT

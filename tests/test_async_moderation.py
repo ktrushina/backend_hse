@@ -15,7 +15,7 @@ from prometheus_client import REGISTRY
 import config
 
 from main import app
-from repositories.database import DATABASE_URL
+from config import DATABASE_URL
 from jobs import audit, moderation_worker as worker, outbox_relay
 from repositories.moderation import ModerationRepository
 
@@ -158,7 +158,7 @@ def test_moderation_result_all_states(moderation_records, status, violation, err
     }
 
 
-@pytest.mark.parametrize('identifier', ['abc', '-1', '1.5'])
+@pytest.mark.parametrize('identifier', ['abc', '-1', '1.5', '2147483648', str(10**30)])
 def test_invalid_task_id(identifier):
     assert client.get(f'/moderation_result/{identifier}').status_code == 400
 
@@ -341,8 +341,8 @@ def test_openapi_documents_actual_response_codes():
     assert set(schema['/simple_predict']['post']['responses']) == {
     '200', '400', '404', '500', '503'
 }
-    assert set(schema['/async_predict']['post']['responses']) == {'202', '400', '404', '500'}
-    assert set(schema['/moderation_result/{task_id}']['get']['responses']) == {'200', '400', '404', '500'}
+    assert set(schema['/async_predict']['post']['responses']) == {'202', '400', '404', '409', '500', '503'}
+    assert set(schema['/moderation_result/{task_id}']['get']['responses']) == {'200', '400', '404', '500', '503'}
 
 @pytest.mark.integration
 def test_worker_temporary_model_errors_then_completes(moderation_records):
@@ -582,7 +582,7 @@ def test_close_redis_unavailable(moderation_records):
     task_id = create_task(item_id)
 
     with patch(
-        "routers.simple_predict.RedisStorage.delete",
+        "repositories.redis_storage.RedisStorage.delete",
         new_callable=AsyncMock,
         side_effect=ConnectionError("Redis unavailable"),
     ):
@@ -640,3 +640,124 @@ def test_close_redis_unavailable(moderation_records):
             await conn.close()
 
     assert asyncio.run(check_queue()) == 0
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"{", b"null", b"[]", None, b"\xff", b'{"task_id":100000000000000000000000}'],
+)
+def test_malformed_kafka_message_reaches_dlq_without_touching_db(raw):
+    message = kafka_message({})
+    message.value = raw
+    message.key = b"\xff"
+    producer = SimpleNamespace(send_and_wait=AsyncMock())
+
+    with patch.object(worker, "mark_failed", new_callable=AsyncMock) as mark_failed:
+        assert asyncio.run(worker.process_message(producer, message)) is False
+        mark_failed.assert_not_awaited()
+
+    sent = producer.send_and_wait.await_args
+    assert sent.args == ("moderation.requests.dlq",)
+    assert sent.kwargs["key"] == message.key
+    assert sent.kwargs["value"]["attempts"] == 1
+    assert sent.kwargs["value"]["source"]["offset"] == message.offset
+    if raw == b"\xff":
+        assert sent.kwargs["value"]["original_base64"] == "/w=="
+
+
+def test_dlq_reports_actual_attempt_when_error_becomes_permanent():
+    event = {
+        "event_id": str(uuid4()), "task_id": 11, "item_id": 17,
+        "created_at": "2026-01-01T00:00:00Z",
+    }
+    producer = SimpleNamespace(send_and_wait=AsyncMock())
+    with patch.object(worker, "handle_event", new_callable=AsyncMock) as handle, \
+         patch.object(worker, "mark_failed", new_callable=AsyncMock) as mark_failed, \
+         patch.object(worker.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+        handle.side_effect = [
+            worker.TemporaryModerationError("transient"),
+            worker.PermanentModerationError("closed"),
+        ]
+        assert asyncio.run(worker.process_message(producer, kafka_message(event))) is False
+
+    assert sleep.await_count == 1
+    assert handle.await_count == 2
+    assert mark_failed.await_args.args[:2] == (11, 17)
+    assert producer.send_and_wait.await_args.kwargs["value"]["attempts"] == 2
+
+
+@pytest.mark.integration
+def test_invalid_timestamp_only_marks_task_with_matching_outbox(moderation_records):
+    task_id = create_task(moderation_records["item_id"])
+    item_id = moderation_records["item_id"]
+
+    async def check():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            event_id = await conn.fetchval(
+                "SELECT event_id FROM outbox WHERE payload->>'task_id' = $1", str(task_id),
+            )
+            producer = SimpleNamespace(send_and_wait=AsyncMock())
+            event = {
+                "event_id": str(uuid4()), "task_id": task_id, "item_id": item_id,
+                "created_at": "invalid",
+            }
+            assert await worker.process_message(producer, kafka_message(event)) is False
+            sql = "SELECT status FROM moderation_results WHERE id = $1"
+            assert await conn.fetchval(sql, task_id) == "pending"
+            event["event_id"] = str(event_id)
+            assert await worker.process_message(producer, kafka_message(event)) is False
+            assert await conn.fetchval(sql, task_id) == "failed"
+        finally:
+            await conn.close()
+
+    asyncio.run(check())
+
+
+@pytest.mark.integration
+def test_close_can_finish_while_worker_waits_for_model(moderation_records, monkeypatch):
+    item_id = moderation_records["item_id"]
+    task_id = create_task(item_id)
+
+    async def check():
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            event_id = await conn.fetchval(
+                "SELECT event_id FROM outbox WHERE payload->>'task_id' = $1", str(task_id),
+            )
+        finally:
+            await conn.close()
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_inference():
+            started.set()
+            await release.wait()
+
+        monkeypatch.setattr(worker, "inference_delay", slow_inference)
+        event = {
+            "event_id": str(event_id), "task_id": task_id, "item_id": item_id,
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+        processing = asyncio.create_task(worker.handle_event(event))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            response = await asyncio.wait_for(
+                asyncio.to_thread(client.post, "/close", params={"item_id": item_id}), 1,
+            )
+            assert response.status_code == 200
+        finally:
+            release.set()
+            with pytest.raises(worker.PermanentModerationError, match="missing or closed"):
+                await processing
+
+        conn = await asyncpg.connect(DATABASE_URL)
+        try:
+            assert await conn.fetchval(
+                "SELECT count(*) FROM processed_events WHERE event_id = $1", event_id,
+            ) == 0
+        finally:
+            await conn.close()
+
+    asyncio.run(check())

@@ -18,7 +18,7 @@ class ItemRepository:
         """Добавить объявление в БД."""
         return await self.conn.fetchval(
             """
-            INSERT INTO items (
+            INSERT INTO advertisements (
                 id, seller_id, name, description,
                 category, images_qty
             )
@@ -36,7 +36,7 @@ class ItemRepository:
     async def get_by_id(self, item_id: int):
         """Получить объявление по ID."""
         return await self.conn.fetchrow(
-            "SELECT * FROM items WHERE id = $1",
+            "SELECT * FROM advertisements WHERE id = $1",
             item_id,
         )
 
@@ -52,7 +52,7 @@ class ItemRepository:
                 i.category,
                 i.images_qty,
                 u.is_verified AS is_verified_seller
-            FROM items AS i
+            FROM advertisements AS i
             INNER JOIN users AS u
                 ON i.seller_id = u.id
             WHERE i.id = $1
@@ -62,46 +62,42 @@ class ItemRepository:
         )
 
 
+    async def get_for_update(self, item_id: int):
+        return await self.conn.fetchrow(
+            "SELECT id, is_closed FROM advertisements WHERE id = $1 FOR UPDATE",
+            item_id,
+        )
 
+    async def acknowledge_invalidation(self, item_id: int, task_id: int) -> None:
+        await self.conn.execute(
+            "DELETE FROM redis_invalidation_queue WHERE task_id = $1 AND item_id = $2",
+            task_id, item_id,
+        )
 
     async def close(self, item_id: int) -> list[int] | None:
         """Close the item and collect Redis keys for invalidation."""
 
         # Lock the item to coordinate with the Kafka worker.
-        item = await self.conn.fetchrow(
-            "SELECT id FROM items WHERE id = $1 FOR UPDATE",
-            item_id,
-        )
+        item = await self.get_for_update(item_id)
 
         if item is None:
             return None
 
         await self.conn.execute(
-            "UPDATE items SET is_closed = TRUE WHERE id = $1",
+            "UPDATE advertisements SET is_closed = TRUE WHERE id = $1",
             item_id,
         )
 
         # Remove saved moderation results.
-        deleted = await self.conn.fetch(
-            """
-            DELETE FROM moderation_results
-            WHERE item_id = $1
-            RETURNING id
-            """,
+        await self.conn.execute(
+            """WITH deleted AS (
+                   DELETE FROM moderation_results WHERE item_id = $1 RETURNING id
+               )
+               INSERT INTO redis_invalidation_queue (task_id, item_id)
+               SELECT id, $1 FROM deleted
+               ON CONFLICT (task_id) DO NOTHING""",
             item_id,
         )
-
-        # Keep every deleted task ID until Redis is cleaned.
-        for row in deleted:
-            await self.conn.execute(
-                """
-                INSERT INTO redis_invalidation_queue (task_id, item_id)
-                VALUES ($1, $2)
-                ON CONFLICT (task_id) DO NOTHING
-                """,
-                row["id"],
-                item_id,
-            )
 
         # Include IDs left from an earlier failed Redis cleanup.
         pending = await self.conn.fetch(

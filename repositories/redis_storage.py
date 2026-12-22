@@ -1,19 +1,6 @@
-
 import json
-import os
 
 from redis.asyncio import Redis
-from redis.backoff import NoBackoff
-from redis.asyncio.retry import Retry
-
-
-def redis_client() -> Redis:
-    return Redis.from_url(
-        os.getenv("REDIS_URL", "redis://localhost:6379/0"),
-        socket_connect_timeout=0.15,
-        socket_timeout=0.15,
-        retry=Retry(NoBackoff(), 0),
-    )
 
 
 class RedisStorage:
@@ -48,3 +35,18 @@ class RedisStorage:
 
     async def delete(self, task_id: int) -> None:
         await self.client.delete(self._key(task_id))
+
+    @staticmethod
+    def _prediction_key(item_id: int, verified: bool, images_qty: int) -> str:
+        return f"moderation:prediction:v1:{item_id}:{int(verified)}:{images_qty}"
+
+    async def get_prediction(self, item_id: int, verified: bool, images_qty: int) -> bool | None:
+        value = await self.client.get(self._prediction_key(item_id, verified, images_qty))
+        return value == b"1" if value in (b"0", b"1") else None
+
+    async def set_prediction(
+        self, item_id: int, verified: bool, images_qty: int, result: bool,
+    ) -> None:
+        await self.client.set(
+            self._prediction_key(item_id, verified, images_qty), int(result), ex=self.DEFAULT_TTL,
+        )

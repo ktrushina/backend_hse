@@ -24,7 +24,7 @@ def test_outbox_cleanup_deletes_both_old_sets():
     )
 
     async def run():
-        with patch.object(outbox_cleanup.asyncpg, 'connect', new=AsyncMock(return_value=conn)):
+        with patch.object(outbox_cleanup, 'connect', new=AsyncMock(return_value=conn)):
             return await outbox_cleanup.cleanup_once()
 
     result = asyncio.run(run())
@@ -45,7 +45,7 @@ def test_outbox_cleanup_skips_locked_run():
     )
 
     async def run():
-        with patch.object(outbox_cleanup.asyncpg, 'connect', new=AsyncMock(return_value=conn)):
+        with patch.object(outbox_cleanup, 'connect', new=AsyncMock(return_value=conn)):
             return await outbox_cleanup.cleanup_once()
 
     assert asyncio.run(run())['skipped'] is True

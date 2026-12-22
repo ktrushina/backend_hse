@@ -1,11 +1,13 @@
 """Request/response schemas for the asynchronous moderation API."""
 from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
+
+from schemas.identifiers import RecordId
 
 
 class AsyncPredictionRequest(BaseModel):
     model_config = ConfigDict(strict=True)
-    item_id: int = Field(ge=0, le=2_147_483_647)
+    item_id: RecordId
 
 
 class TaskCreated(BaseModel):

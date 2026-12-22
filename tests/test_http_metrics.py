@@ -57,7 +57,7 @@ def test_unmatched_route():
 def test_route_template(monkeypatch):
     """Different IDs on the real moderation route share one series."""
     from unittest.mock import AsyncMock
-    from routers.async_predict import CachedModerationRepository
+    from repositories.cached_moderation import CachedModerationRepository
 
     monkeypatch.setattr(CachedModerationRepository, "get_task", AsyncMock(return_value=None))
     path = "/moderation_result/{task_id}"

@@ -8,9 +8,8 @@ import logging
 import os
 from datetime import datetime, timezone
 
-import asyncpg
 
-from repositories.database import DATABASE_URL
+from clients.postgres import connect
 
 logger = logging.getLogger(__name__)
 LOCK_ID = int(os.getenv('OUTBOX_CLEANUP_LOCK_ID', '5000001'))
@@ -18,7 +17,7 @@ LOCK_ID = int(os.getenv('OUTBOX_CLEANUP_LOCK_ID', '5000001'))
 
 async def cleanup_once() -> dict:
     """Return deleted row counts; skip immediately when another cleanup owns the lock."""
-    conn = await asyncpg.connect(DATABASE_URL)
+    conn = await connect()
     locked = False
     try:
         locked = await conn.fetchval('SELECT pg_try_advisory_lock($1::BIGINT)', LOCK_ID)

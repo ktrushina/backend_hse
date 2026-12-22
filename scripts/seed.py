@@ -1,9 +1,7 @@
 """Create a non-destructive, repeatable set of open items for the k6 scenario."""
 import asyncio
 
-import asyncpg
-
-from repositories.database import DATABASE_URL
+from clients.postgres import connect
 
 
 FIRST_ID = 2_000_000_000
@@ -11,7 +9,7 @@ ITEM_COUNT = 1000
 
 
 async def main():
-    conn = await asyncpg.connect(DATABASE_URL)
+    conn = await connect()
     try:
         async with conn.transaction():
             await conn.execute(
@@ -21,14 +19,14 @@ async def main():
                 FIRST_ID,
             )
             await conn.execute(
-                """INSERT INTO items(id, seller_id, name, description, category, images_qty)
+                """INSERT INTO advertisements(id, seller_id, name, description, category, images_qty)
                    SELECT id, $1, 'k6 item ' || id, 'Reliability load test', 1, id % 4
                    FROM generate_series($1::int, $2::int) AS id
                    ON CONFLICT (id) DO NOTHING""",
                 FIRST_ID, FIRST_ID + ITEM_COUNT - 1,
             )
             count = await conn.fetchval(
-                """SELECT count(*) FROM items
+                """SELECT count(*) FROM advertisements
                    WHERE id BETWEEN $1 AND $2 AND seller_id = $1 AND NOT is_closed
                      AND name = 'k6 item ' || id""",
                 FIRST_ID, FIRST_ID + ITEM_COUNT - 1,

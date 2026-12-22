@@ -3,8 +3,6 @@ import time
 
 from contextlib import asynccontextmanager
 
-import asyncpg
-
 import config
 
 from fastapi import FastAPI, Request
@@ -17,19 +15,17 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from observability.tracing import REQUEST_ID_HEADER, RequestTraceMiddleware, configure_logging
 from services.model_runner import ModelOverloaded
 
-from repositories.database import (
-    DATABASE_URL,
-    DB_POOL_MIN_SIZE,
-    DB_POOL_MAX_SIZE,
-    db_connection,
-)
-from repositories.redis_storage import redis_client
+from clients.postgres import DatabaseUnavailable, create_pool
+from clients.redis import redis_client
+from routers.dependencies import database_for
 
 from routers.predict import router as predict_router
 from routers.simple_predict import router as simple_predict_router
 from routers.async_predict import router as async_predict_router
 
 from observability.metrics import (
+    DB_POOL_ACTIVE,
+    DB_POOL_MAX,
     HTTP_REQUESTS_TOTAL,
     HTTP_REQUEST_DURATION,
     HTTP_IN_FLIGHT_REQUESTS,
@@ -52,11 +48,11 @@ async def lifespan(app: FastAPI):
         raise ValueError("Model concurrency and queue timeout must be nonnegative")
     app.state.model_limiter = asyncio.Semaphore(limit) if limit else None
 
-    app.state.db_pool = await asyncpg.create_pool(
-        dsn=DATABASE_URL,
-        min_size=DB_POOL_MIN_SIZE,
-        max_size=DB_POOL_MAX_SIZE,
-    )
+    pool = await create_pool()
+    app.state.db_pool = pool
+    # Sample the pool itself so a handed-off slot cannot be counted twice.
+    DB_POOL_ACTIVE.set_function(lambda: pool.get_size() - pool.get_idle_size())
+    DB_POOL_MAX.set(config.DB_POOL_MAX_SIZE)
 
     try:
         async with redis_client() as cache:
@@ -66,8 +62,8 @@ async def lifespan(app: FastAPI):
         del app.state.model_limiter
         if hasattr(app.state, "redis"):
             del app.state.redis
-        pool = app.state.db_pool
         del app.state.db_pool
+        DB_POOL_ACTIVE.set_function(lambda: 0)
         await pool.close()
 
 
@@ -141,6 +137,11 @@ async def model_overloaded(request: Request, exc: ModelOverloaded):
     )
 
 
+@app.exception_handler(DatabaseUnavailable)
+async def database_unavailable(request: Request, exc: DatabaseUnavailable):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
 @app.exception_handler(Exception)
 async def unexpected_error(request: Request, exc: Exception):
     # Starlette renders unhandled 500s outside user middleware.
@@ -166,7 +167,7 @@ async def live():
 async def ready(request: Request):
     try:
         async with asyncio.timeout(0.5):
-            async with db_connection(request) as conn:
+            async with database_for(request)() as conn:
                 await conn.fetchval("SELECT 1")
     except Exception:
         return JSONResponse(

@@ -4,7 +4,7 @@ import asyncio
 import asyncpg
 import pytest
 
-from repositories.database import DATABASE_URL
+from config import DATABASE_URL
 from repositories.items import ItemRepository
 from repositories.users import UserRepository
 

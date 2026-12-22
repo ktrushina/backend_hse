@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from redis.asyncio import Redis
 
 from main import app
-from repositories.database import DATABASE_URL
+from config import DATABASE_URL
 from repositories.redis_storage import RedisStorage
 from unittest.mock import AsyncMock, patch
 
@@ -183,7 +183,7 @@ def test_close_redis_unavailable(db_records):
     try:
         # Simulate Redis being unavailable.
         with patch(
-            "routers.simple_predict.RedisStorage.delete",
+            "repositories.redis_storage.RedisStorage.delete",
             new_callable=AsyncMock,
             side_effect=ConnectionError("Redis unavailable"),
         ):

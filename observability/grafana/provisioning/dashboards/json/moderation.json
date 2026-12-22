@@ -283,8 +283,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max(db_pool_active_connections{job=\"api\"})",
-          "legendFormat": "Занято",
+          "expr": "max(max_over_time(db_pool_active_connections{job=\"api\"}[15s]))",
+          "legendFormat": "Пик занятости за 15 с",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -591,6 +591,70 @@
           "refId": "A",
           "expr": "sum(increase(http_request_duration_seconds_bucket{job=\"api\",method=\"POST\",path=\"/simple_predict\",le=\"0.35\"}[30d])) / sum(increase(http_request_duration_seconds_count{job=\"api\",method=\"POST\",path=\"/simple_predict\"}[30d]))",
           "legendFormat": "SLI",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "title": "Модель · Вызовы в работе",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 56,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(model_in_flight{job=\"api\"})",
+          "legendFormat": "Занято слотов",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "title": "Модель · Отказы Bulkhead",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 63,
+        "w": 12,
+        "h": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(model_rejected_total{job=\"api\"}[1m]))",
+          "legendFormat": "Отказов в секунду",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"

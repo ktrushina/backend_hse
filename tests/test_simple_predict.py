@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from main import app
-from repositories.database import DATABASE_URL
+from config import DATABASE_URL
 from routers.predict import get_prediction_service
 
 from unittest.mock import AsyncMock
@@ -126,7 +126,7 @@ def test_database_connection_error():
     """Если PostgreSQL недоступен, возвращаем HTTP 503"""
 
     with patch(
-        "repositories.database.asyncpg.connect",
+        "clients.postgres.asyncpg.connect",
         new_callable=AsyncMock,
     ) as mock_connect:
         mock_connect.side_effect = ConnectionError(

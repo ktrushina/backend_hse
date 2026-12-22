@@ -15,7 +15,7 @@ def test_cache_hit_skips_database():
     }
     connect = AsyncMock()
 
-    repository = CachedModerationRepository(cache, connect=connect)
+    repository = CachedModerationRepository(cache, connect_db=connect)
 
     result = asyncio.run(repository.get_task(12))
 
@@ -40,7 +40,7 @@ def test_cache_miss_reads_database_and_writes_cache():
 
     connect = AsyncMock(return_value=conn)
 
-    repository = CachedModerationRepository(cache, connect=connect)
+    repository = CachedModerationRepository(cache, connect_db=connect)
 
     result = asyncio.run(repository.get_task(12))
 
@@ -58,3 +58,27 @@ def test_cache_invalidation():
     asyncio.run(repository.invalidate(12))
 
     cache.delete.assert_awaited_once_with(12)
+
+
+def test_close_invalidation_acknowledges_only_successful_redis_deletes():
+    from contextlib import asynccontextmanager
+    from unittest.mock import Mock
+
+    import pytest
+
+    from repositories.cached_moderation import CacheInvalidationFailed
+
+    conn = AsyncMock()
+    cache = Mock(delete=AsyncMock(side_effect=[None, ConnectionError()]))
+
+    @asynccontextmanager
+    async def database():
+        yield conn
+
+    repository = CachedModerationRepository(cache)
+    with pytest.raises(CacheInvalidationFailed):
+        asyncio.run(repository.invalidate_closed_item(database, item_id=5, task_ids=[12, 13]))
+
+    assert [call.args for call in cache.delete.await_args_list] == [(12,), (13,)]
+    conn.execute.assert_awaited_once()
+    assert conn.execute.await_args.args[1:] == (12, 5)
